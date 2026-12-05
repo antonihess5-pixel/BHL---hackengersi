@@ -21,7 +21,7 @@
 
 // ---------------- configuration ----------------
 const char *AP_SSID = "BHL-Centrum";
-const char *AP_PASS = "zmien-to-haslo";        // CHANGE before deployment, min. 8 characters
+const char *AP_PASS = "dobra123";              // operator Wi-Fi password, min. 8 characters
 const IPAddress AP_IP(192, 168, 5, 1);
 const IPAddress AP_MASK(255, 255, 255, 0);
 
