@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Łączność awaryjna</title>
+<!-- Captive-portal landing page, served over plain HTTP. Self-contained: no external files.
+     The real form needs HTTPS (GPS), so this page only sends the user there. -->
+<style>
+  * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; touch-action: manipulation; }
+  body { margin: 0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+         font-size: 17px; line-height: 1.45; color: #111827; background: #f3f4f6; }
+  header { background: #b91c1c; color: #fff; padding: 16px; display: flex; align-items: center; gap: 12px; }
+  .mark { display: grid; place-items: center; width: 46px; height: 46px; border-radius: 10px;
+          background: #fff; color: #b91c1c; font-weight: 900; font-size: 15px; }
+  h1 { margin: 0; font-size: 1.25rem; }
+  main { max-width: 520px; margin: 0 auto; padding: 16px; }
+  .card { background: #fff; border: 1px solid #d1d5db; border-radius: 14px; padding: 16px; margin-bottom: 14px; }
+  .go { display: block; width: 100%; padding: 18px; border-radius: 14px; background: #b91c1c; color: #fff;
+        text-align: center; font-size: 1.15rem; font-weight: 800; text-decoration: none;
+        box-shadow: 0 6px 16px rgba(185,28,28,.35); }
+  .addr { display: inline-block; padding: 2px 8px; border-radius: 6px; background: #f3f4f6;
+          font-family: ui-monospace, monospace; font-weight: 700; }
+  ol { margin: 8px 0 0; padding-left: 22px; }
+  li { margin-bottom: 8px; }
+  .small { color: #4b5563; font-size: .9rem; }
+</style>
+</head>
+<body>
+<header>
+  <span class="mark">SOS</span>
+  <h1>Łączność awaryjna</h1>
+</header>
+<main>
+  <div class="card">
+    <p style="margin-top:0">Ta sieć pozwala wysłać zgłoszenie do centrum kryzysowego bez internetu i bez zasięgu.
+      Zgłoszenie zawiera Twoją pozycję GPS.</p>
+    <a class="go" href="/go">Otwórz formularz zgłoszenia</a>
+  </div>
+
+  <div class="card">
+    <strong>Jeśli formularz się nie otworzy:</strong>
+    <ol>
+      <li>Zamknij to okno, ale <strong>nie rozłączaj się</strong> z siecią SIEĆ AWARYJNA.</li>
+      <li>Otwórz przeglądarkę (Chrome lub Safari) i wpisz <span class="addr">192.168.4.1</span></li>
+      <li>Zezwól stronie na dostęp do lokalizacji.</li>
+    </ol>
+  </div>
+
+  <p class="small">Jeśli masz zasięg komórkowy i zagrożone jest życie, dzwoń 112.</p>
+</main>
+</body>
+</html>

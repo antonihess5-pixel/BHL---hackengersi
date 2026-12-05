@@ -1,0 +1,3 @@
+data/tls/
+duckdns.env
+.certbot/

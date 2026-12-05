@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Centrum kryzysowe · zgłoszenia</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="top">
+  <div class="brand">
+    <span class="mark">SOS</span>
+    <div>
+      <h1>Centrum kryzysowe</h1>
+      <p>Zgłoszenia z sieci LoRa</p>
+    </div>
+  </div>
+  <div class="stats">
+    <div class="stat crit"><span id="n-crit">0</span>krytyczne</div>
+    <div class="stat urg"><span id="n-urg">0</span>pilne</div>
+    <div class="stat"><span id="n-open">0</span>otwarte</div>
+  </div>
+  <div class="top-right">
+    <span class="pill" id="link"><span class="dot"></span><span id="link-text">Łączenie…</span></span>
+    <button type="button" class="sound" id="sound" aria-pressed="false">Włącz alarm dźwiękowy</button>
+  </div>
+</header>
+
+<div class="layout">
+  <aside class="side">
+    <div class="filters" role="tablist">
+      <button type="button" class="filter active" data-filter="open">Otwarte</button>
+      <button type="button" class="filter" data-filter="new">Nowe</button>
+      <button type="button" class="filter" data-filter="all">Wszystkie</button>
+    </div>
+    <ul class="list" id="list"></ul>
+    <p class="empty" id="empty">Brak zgłoszeń.</p>
+
+    <h2 class="side-h">Węzły</h2>
+    <ul class="nodes" id="nodes"></ul>
+    <p class="empty" id="nodes-empty">Żaden węzeł jeszcze się nie zgłosił.</p>
+  </aside>
+
+  <main class="detail" id="detail">
+    <div class="placeholder" id="placeholder">Wybierz zgłoszenie z listy.</div>
+
+    <article id="report" hidden>
+      <div class="d-head">
+        <span class="level" id="d-level"></span>
+        <h2 id="d-title"></h2>
+        <span class="d-time" id="d-time"></span>
+      </div>
+
+      <div class="grid">
+        <section class="box">
+          <h3>Lokalizacja GPS</h3>
+          <div class="coords" id="d-coords"></div>
+          <div class="muted" id="d-acc"></div>
+          <div class="actions">
+            <button type="button" class="btn" id="copy">Kopiuj współrzędne</button>
+            <a class="btn" id="osm" target="_blank" rel="noopener">OpenStreetMap</a>
+            <a class="btn" id="gmaps" target="_blank" rel="noopener">Google Maps</a>
+          </div>
+          <div class="muted small">Mapy działają, jeśli laptop ma też dostęp do internetu.</div>
+        </section>
+
+        <section class="box">
+          <h3>Osoby</h3>
+          <div class="people"><span id="d-people"></span> osób · <span id="d-injured"></span> rannych</div>
+          <dl>
+            <dt>Opis miejsca</dt><dd id="d-loc"></dd>
+            <dt>Kontakt</dt><dd id="d-name"></dd>
+          </dl>
+        </section>
+      </div>
+
+      <section class="box">
+        <h3>Wiadomość</h3>
+        <p class="text" id="d-text"></p>
+        <div class="muted small" id="d-radio"></div>
+      </section>
+
+      <section class="box">
+        <h3>Status zgłoszenia</h3>
+        <div class="states" id="states">
+          <button type="button" data-state="new">Nowe</button>
+          <button type="button" data-state="accepted">Przyjęte</button>
+          <button type="button" data-state="progress">W realizacji</button>
+          <button type="button" data-state="closed">Zamknięte</button>
+        </div>
+      </section>
+
+      <section class="box">
+        <h3>Odpowiedź do zgłaszającego</h3>
+        <div class="last-reply" id="last-reply" hidden>
+          <div class="muted small" id="last-reply-status"></div>
+          <div id="last-reply-text"></div>
+        </div>
+        <div class="quick" id="quick"></div>
+        <form id="reply-form">
+          <textarea id="reply" rows="3" placeholder="Napisz odpowiedź. Trafi na telefon osoby, która wysłała zgłoszenie."></textarea>
+          <div class="reply-bar">
+            <span class="muted small" id="reply-bytes"></span>
+            <button type="submit" class="send" id="reply-send">Wyślij odpowiedź</button>
+          </div>
+        </form>
+      </section>
+    </article>
+  </main>
+</div>
+
+<div class="toast" id="toast" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="pl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#b91c1c">
+<title>Łączność awaryjna</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand">
+    <span class="brand-mark" aria-hidden="true">SOS</span>
+    <div>
+      <h1>Łączność awaryjna</h1>
+      <p class="sub">Wiadomość trafi radiem do centrum kryzysowego</p>
+    </div>
+  </div>
+  <div class="node" id="node-status" role="status" aria-live="polite">
+    <span class="dot" id="node-dot"></span>
+    <span id="node-text">Łączenie z węzłem…</span>
+  </div>
+</header>
+
+<main>
+  <p class="notice">
+    Jeśli masz zasięg komórkowy i zagrożone jest życie, <strong>dzwoń 112</strong>.
+    Ta strona działa bez internetu i bez zasięgu.
+  </p>
+
+  <form id="sos-form" novalidate>
+
+    <section class="card">
+      <h2><span class="step">1</span>Co się dzieje?</h2>
+      <div class="presets" id="presets" role="radiogroup" aria-label="Rodzaj zgłoszenia"></div>
+    </section>
+
+    <section class="card" id="gps-card">
+      <h2><span class="step">2</span>Twoja lokalizacja GPS <span class="req">wymagane</span></h2>
+      <div class="gps" id="gps" data-state="wait">
+        <div class="gps-main">
+          <span class="gps-icon" aria-hidden="true"></span>
+          <div>
+            <div class="gps-title" id="gps-title">Ustalanie pozycji…</div>
+            <div class="gps-detail" id="gps-detail">Zezwól stronie na dostęp do lokalizacji, gdy telefon zapyta.</div>
+          </div>
+        </div>
+        <button type="button" class="gps-retry" id="gps-retry" hidden>Spróbuj ponownie</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2><span class="step">3</span>Szczegóły</h2>
+
+      <div class="row">
+        <div class="counter">
+          <label for="people">Ile osób jest z tobą (łącznie z tobą)?</label>
+          <div class="stepper">
+            <button type="button" data-step="people" data-dir="-1" aria-label="Mniej osób">−</button>
+            <input id="people" name="people" type="number" inputmode="numeric" min="1" max="99" value="1">
+            <button type="button" data-step="people" data-dir="1" aria-label="Więcej osób">+</button>
+          </div>
+        </div>
+        <div class="counter">
+          <label for="injured">Ile osób jest rannych?</label>
+          <div class="stepper">
+            <button type="button" data-step="injured" data-dir="-1" aria-label="Mniej rannych">−</button>
+            <input id="injured" name="injured" type="number" inputmode="numeric" min="0" max="99" value="0">
+            <button type="button" data-step="injured" data-dir="1" aria-label="Więcej rannych">+</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="field">
+        <label for="loc">Opis miejsca <span class="opt">opcjonalnie</span></label>
+        <input id="loc" name="loc" type="text" autocomplete="street-address"
+               placeholder="np. blok B, 2 piętro, mieszk. 7">
+        <div class="meta"><span class="hint">GPS nie zna piętra ani mieszkania. Dopisz je tutaj.</span><span class="bytes" id="loc-bytes"></span></div>
+      </div>
+
+      <div class="field">
+        <label for="name">Imię lub nr telefonu <span class="opt">opcjonalnie</span></label>
+        <input id="name" name="name" type="text" autocomplete="name" placeholder="np. Anna, 600 123 456">
+        <div class="meta"><span class="hint"></span><span class="bytes" id="name-bytes"></span></div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2><span class="step">4</span>Twoja wiadomość <span class="opt">opcjonalnie</span></h2>
+      <div class="field">
+        <label for="text" class="sr-only">Treść wiadomości</label>
+        <textarea id="text" name="text" rows="3"
+                  placeholder="Opisz krótko sytuację, np. starsza osoba z cukrzycą, brak insuliny"></textarea>
+        <div class="meta"><span class="hint">Pisz krótko. Wiadomość idzie radiem o małej przepustowości.</span><span class="bytes" id="text-bytes"></span></div>
+      </div>
+    </section>
+
+    <div class="send-bar">
+      <p class="error" id="form-error" role="alert"></p>
+      <button type="submit" class="send" id="send-btn">Wyślij zgłoszenie</button>
+    </div>
+  </form>
+
+  <section class="card" id="history-card" hidden>
+    <h2>Twoje zgłoszenia</h2>
+    <ul class="history" id="history"></ul>
+  </section>
+</main>
+
+<footer class="foot">
+  <span>ID urządzenia: <code id="device-id">----</code></span>
+  <span>Nie zamykaj tej strony, aby zobaczyć odpowiedź z centrum.</span>
+</footer>
+
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="app.js"></script>
+</body>
+</html>
