@@ -3,7 +3,7 @@
 ## Architektura
 
 ```
- telefon ──Wi-Fi "SIEĆ AWARYJNA - 12313"──> WĘZEŁ (ESP32 + SX1278, bateria)  ~~LoRa 433 MHz~~>  CENTRALA (ESP32 + SX1278)  <──Wi-Fi "BHL-Centrum"── laptop operatora
+ telefon ──Wi-Fi "SIEĆ AWARYJNA - 12313"──> WĘZEŁ (ESP32 + SX1278, bateria)  ~~LoRa 433 MHz~~>  CENTRALA (ESP32 + SX1278)  <──Wi-Fi "SIEĆ AWARYJNA - CENTRALA"── laptop operatora
           HTTPS 192.168.4.1   esp32-portal/                                       esp32-central/               HTTP 192.168.5.1
 ```
 

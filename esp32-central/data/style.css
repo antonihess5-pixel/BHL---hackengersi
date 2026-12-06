@@ -65,6 +65,8 @@ button { font: inherit; }
 .filters { display: flex; gap: 6px; margin-bottom: 10px; }
 .filter { flex: 1; padding: 7px; border-radius: 8px; border: 1px solid var(--line); background: #fff; cursor: pointer; }
 .filter.active { background: var(--ink); color: #fff; border-color: var(--ink); }
+.sortby { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; font-size: .85rem; color: var(--muted); }
+.sortby select { flex: 1; font: inherit; color: var(--ink); padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); background: #fff; }
 
 .list { list-style: none; margin: 0; padding: 0; }
 .item {

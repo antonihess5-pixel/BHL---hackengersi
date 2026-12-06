@@ -55,6 +55,10 @@
   var serverNowMs = 0, serverSeenAt = 0;
   var selected = null;
   var filter = 'open';
+  // Order of the list: prio = urgency (critical, urgent, info), then newest; new / old = time received.
+  // Closed reports always go last. Remembered in this browser.
+  var sortBy = 'prio';
+  try { sortBy = localStorage.getItem('panel.sort') || 'prio'; } catch (e) {}
   var firstLoad = true;
   var lastNodesJson = '';
 
@@ -125,9 +129,13 @@
       })
       .sort(function (a, b) {
         if ((a.state === 'closed') !== (b.state === 'closed')) return a.state === 'closed' ? 1 : -1;
-        var la = LEVEL_RANK[info(a.code)[1]], lb = LEVEL_RANK[info(b.code)[1]];
-        if (la !== lb) return la - lb;
-        return (reportTime(b) || 0) - (reportTime(a) || 0);
+        var ta = reportTime(a) || 0, tb = reportTime(b) || 0;
+        if (sortBy === 'old') return ta - tb;
+        if (sortBy === 'prio') {
+          var la = LEVEL_RANK[info(a.code)[1]], lb = LEVEL_RANK[info(b.code)[1]];
+          if (la !== lb) return la - lb;
+        }
+        return tb - ta;
       });
   }
 
@@ -279,6 +287,14 @@
   $('list').addEventListener('click', function (e) {
     var li = e.target.closest('.item');
     if (li) { selected = li.dataset.key; render(); }
+  });
+
+  $('sort').value = sortBy;
+  if ($('sort').value !== sortBy) $('sort').value = sortBy = 'prio';
+  $('sort').addEventListener('change', function () {
+    sortBy = this.value;
+    try { localStorage.setItem('panel.sort', sortBy); } catch (e) {}
+    render();
   });
 
   document.querySelectorAll('.filter').forEach(function (b) {

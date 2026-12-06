@@ -46,6 +46,13 @@
       <button type="button" class="filter" data-filter="new">Nowe</button>
       <button type="button" class="filter" data-filter="all">Wszystkie</button>
     </div>
+    <label class="sortby">Sortuj
+      <select id="sort">
+        <option value="prio">pilność, potem najnowsze</option>
+        <option value="new">czas otrzymania: najnowsze</option>
+        <option value="old">czas otrzymania: najstarsze</option>
+      </select>
+    </label>
     <ul class="list" id="list"></ul>
     <p class="empty" id="empty">Brak zgłoszeń.</p>
   </aside>

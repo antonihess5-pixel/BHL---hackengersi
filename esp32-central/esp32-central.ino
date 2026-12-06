@@ -1,7 +1,7 @@
 // MOST central unit: ESP32 + SX1278 LoRa in the crisis centre.
 //
 // Receives every report from the SOS nodes, acknowledges it at once over LoRa and shows it to the
-// operator on a web panel. The operator connects a laptop to the Wi-Fi "BHL-Centrum" (WPA2) and
+// operator on a web panel. The operator connects a laptop to the Wi-Fi "SIEĆ AWARYJNA - CENTRALA" (WPA2) and
 // opens http://192.168.5.1/ . From the panel they change report status and reply; replies go back
 // over LoRa to the node and the phone that sent the report. A reply is resent, without giving up,
 // until the node confirms it (delivered); the node later reports when the phone has shown it (seen).
@@ -51,7 +51,7 @@
 #include <algorithm>
 
 // ---------------- configuration ----------------
-const char *AP_SSID = "BHL-Centrum";
+const char *AP_SSID = "SIEĆ AWARYJNA - CENTRALA";   // 25 bytes in UTF-8, SSID limit is 32
 const char *AP_PASS = "dobra123";              // operator Wi-Fi password, min. 8 characters
 const IPAddress AP_IP(192, 168, 5, 1);
 const IPAddress AP_MASK(255, 255, 255, 0);
@@ -1031,7 +1031,7 @@ void apiRadioLog() {
 }
 
 // ---------------- DNS + captive portal ----------------
-// Every name resolves to the central unit, so a laptop or phone joining "BHL-Centrum" gets the
+// Every name resolves to the central unit, so a laptop or phone joining the centre's Wi-Fi gets the
 // operator panel in its "sign in to network" window, and any address typed in a browser lands there.
 // The central unit has no HTTPS server, so stray TLS connections are refused at once and cost nothing.
 void dnsAnswer(AsyncUDPPacket &pkt) {
