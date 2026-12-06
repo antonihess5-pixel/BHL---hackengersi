@@ -799,10 +799,10 @@ int splitFields(char *s, char **parts, int maxParts) {
 void handlePacket(char *pkt, const char *from) {
   char *f[6];
   int n = splitFields(pkt, f, 6);         // last field (reply text) may contain anything
-  if (n < 4 || strcmp(f[1], nodeId) != 0) return;   // not for this node
-  uint16_t id = atoi(f[3]);
+  if (n < 3 || strcmp(f[1], nodeId) != 0) return;   // not for this node (X has only 3 fields)
+  uint16_t id = n >= 4 ? atoi(f[3]) : 0;
 
-  if (strcmp(f[0], "A") == 0) {            // A|node|from|id : centre got the report
+  if (strcmp(f[0], "A") == 0 && n >= 4) {  // A|node|from|id : centre got the report
     xSemaphoreTake(lock, portMAX_DELAY);
     Report *r = findReport(f[2], id);
     if (r && r->status != ST_ACK)
