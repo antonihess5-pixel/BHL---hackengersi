@@ -37,7 +37,7 @@
 // ---------------- configuration ----------------
 const char *AP_SSID_PREFIX = "SIEĆ AWARYJNA - ";   // + beacon number, e.g. "SIEĆ AWARYJNA - 12313"
 const int AP_CHANNEL = 6;
-const int AP_MAX_CLIENTS = 8;          // ESP32 softAP max is 10
+const int AP_MAX_CLIENTS = 10;         // ESP32 softAP max is 10
 const IPAddress AP_IP(192, 168, 4, 1);
 const IPAddress AP_MASK(255, 255, 255, 0);
 
@@ -57,6 +57,7 @@ const int LORA_TX_DBM = 20;
 const int DUTY_CYCLE_PCT = 10;
 
 const int MAX_REPORTS = 24;
+const int MAX_OPEN_PER_PHONE = 3;      // unconfirmed reports one phone (IP) may hold, so one phone cannot fill the node
 // Delivery is never given up: a report (and a "seen" receipt) is resent until the centre confirms it.
 // Gaps after each try: 6 s, 15 s, 30 s, then every 60 s, plus up to 3 s of jitter.
 const uint32_t RETRY_MS[] = {6000, 15000, 30000, 60000};
@@ -93,6 +94,7 @@ struct Report {
   uint16_t tries;               // radio transmissions of M so far
   uint32_t nextTxAt;
   uint32_t createdAt;
+  uint32_t ip;                  // phone that sent it, for MAX_OPEN_PER_PHONE
   bool hasReply;
   uint16_t replyN;              // highest reply number from the centre (1, 2, ...), R/K/V/W carry it
   uint16_t seenN;               // the phone has shown replies 1..seenN to the user
@@ -672,6 +674,13 @@ esp_err_t apiSend(httpd_req_t *req) {
   xSemaphoreTake(lock, portMAX_DELAY);
   Report *r = findReport(from, id);
   if (!r) {                                     // a retry from the phone keeps the existing report
+    uint32_t ip = clientIp(req);
+    int open = 0;
+    for (auto &o : reports) if (o.used && o.status != ST_ACK && o.ip == ip) open++;
+    if (open >= MAX_OPEN_PER_PHONE) {
+      xSemaphoreGive(lock);
+      return sendJson(req, "{\"ok\":false,\"error\":\"too many open reports\"}", "429 Too Many Requests");
+    }
     r = allocReport();
     if (!r) {
       xSemaphoreGive(lock);
@@ -693,6 +702,7 @@ esp_err_t apiSend(httpd_req_t *req) {
     // The message gets what is left of the shared budget (the phone already keeps to it).
     copyField(r->text, doc["text"] | "", min(LIM_TEXT, LIM_TOTAL - (int)strlen(r->loc) - (int)strlen(r->name)));
     r->createdAt = millis();
+    r->ip = ip;
     r->nextTxAt = millis();
     r->status = ST_QUEUED;
   }

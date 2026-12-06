@@ -409,7 +409,8 @@ void handlePacket(const char *raw, int rssi, float snr) {
     node->flightLeft = n >= 8 ? strtoul(f[7], NULL, 10) : 0;
     char pong[48];
     snprintf(pong, sizeof(pong), "P|%s|%d|%.1f", f[1], rssi, snr);
-    queuePacket(pong, 150);
+    // The pong is only link information: skip it when the queue is busy, so ACKs and replies go first.
+    if (txqCount < TXQ_LEN / 2) queuePacket(pong, 150);
     // Flight mode change asked in the panel: sent after each heartbeat until the node reports it.
     if (node->flightWant >= 0) {
       if ((node->flightWant > 0) == (node->flightLeft > 0)) node->flightWant = -1;

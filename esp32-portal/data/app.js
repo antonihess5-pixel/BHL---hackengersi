@@ -431,7 +431,12 @@
       .then(function (res) {
         inflight = false;
         if (res.ok && m.status === 'sending') { m.status = res.status || 'queued'; save(); renderHistory(); }
-        // 503 node full: the next poll tries again.
+        // 429: this phone already has several reports waiting for the centre; 503 node full.
+        // Either way the next poll tries again, the report stays on the phone.
+        if (res.httpStatus === 429 && !m.limitShown) {
+          m.limitShown = true;
+          toast('Twoje poprzednie zgłoszenia czekają jeszcze na centralę. To wyślę, gdy centrala je potwierdzi.');
+        }
       })
       .catch(function () {
         inflight = false;
