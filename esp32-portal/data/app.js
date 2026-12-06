@@ -3,8 +3,10 @@
 // Talks to the node firmware (see ../PROTOCOL.md):
 //   POST /api/send      {from, id, code, people, injured, lat?, lon?, acc?, loc, name, text}
 //                       without lat/lon, loc (the address typed by the user) is required
-//   GET  /api/status?from=ID -> {node:{id, lora, clients}, messages:[{id, status, tries}],
+//   GET  /api/status?from=ID -> {node:{id, lora, clients}, gen, messages:[{id, status, tries}],
 //                                replies:[{ref, seq, text, seen}], followups:[{ref, n, status}]}
+//                       gen: number of the last history reset in the centre; when it goes up, the
+//                       page forgets its reports (otherwise it would send them to the node again)
 //   POST /api/seen      {from, id, n}       reply n was shown to the user
 //   POST /api/followup  {from, id, n, text} message n to the centre about report id; 404 if the node
 //                                           does not know the report (the page then sends it again)
@@ -46,7 +48,10 @@
   var byteLen = function (s) { return enc.encode(s).length; };
 
   // ---------------- state ----------------
-  var state = load() || { deviceId: newDeviceId(), nextId: 1, messages: [] };
+  // gen: history reset number seen on the node; null = new page, take the node's number as it is.
+  // Older pages have no gen: 0, so a reset made since then clears them too.
+  var state = load() || { deviceId: newDeviceId(), nextId: 1, messages: [], gen: null };
+  if (state.gen === undefined) state.gen = 0;
   var selected = null;
   var gps = null;               // {lat, lon, acc, ts}
   var manual = false;           // the user types the address instead of GPS
@@ -470,6 +475,19 @@
     if (node.lora === false) setNode('bad', 'Punkt ' + (node.id || '') + ' · awaria radia');
     else setNode('ok', 'Punkt ' + (node.id || ''));
     setLink(node.lora === false ? 0 : node.bars == null ? -1 : node.bars);
+
+    // History reset in the centre: forget every report before anything below resends them.
+    if (typeof s.gen === 'number') {
+      if (state.gen === null) { state.gen = s.gen; save(); }
+      else if (s.gen > state.gen) {
+        state.gen = s.gen;
+        state.messages = [];
+        save();
+        renderHistory();
+        showView('form');
+        return;
+      }
+    }
 
     var known = {}, knownF = {}, changed = false;
     (s.messages || []).forEach(function (u) {

@@ -51,6 +51,7 @@
   var reports = {};          // key -> report
   var nodes = [];
   var since = 0;
+  var gen = null;            // history reset number from /api/state
   var serverNowMs = 0, serverSeenAt = 0;
   var selected = null;
   var filter = 'open';
@@ -87,6 +88,9 @@
     fetch('/api/state?since=' + since, { cache: 'no-store' })
       .then(function (r) { return r.json(); })
       .then(function (s) {
+        // History reset (here or in another operator's panel): start over with a clean page.
+        if (gen !== null && s.gen !== gen) { location.reload(); return; }
+        gen = s.gen;
         serverNowMs = s.nowMs;
         serverSeenAt = Date.now();
         since = s.seq;
@@ -496,6 +500,22 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(function () { $('toast').hidden = true; }, 4000);
   }
+
+  // ---------------- history reset (hidden) ----------------
+  // Five quick clicks on the red "SOS" mark: clean slate before a presentation. Clears the centre,
+  // the beacons (X packet) and the history on the phones; see apiReset() in esp32-central.ino.
+  var markClicks = [];
+  document.querySelector('.mark').addEventListener('click', function () {
+    var now = Date.now();
+    markClicks = markClicks.filter(function (t) { return now - t < 3000; }).concat([now]);
+    if (markClicks.length < 5) return;
+    markClicks = [];
+    if (!confirm('Wyczyścić historię całego systemu?\n\nZnikną wszystkie zgłoszenia, odpowiedzi, wiadomości ' +
+                 'i log radiowy w centrali, zgłoszenia w beaconach i historia na telefonach. Tego nie da się cofnąć.')) return;
+    post('/api/reset', { confirm: 'RESET' })
+      .then(function (res) { if (!res.ok) throw res; location.reload(); })
+      .catch(function () { toast('Nie udało się wyczyścić historii.'); });
+  });
 
   poll();
   setInterval(poll, POLL_MS);

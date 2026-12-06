@@ -23,6 +23,7 @@ telefon ──Wi-Fi──> BEACON (ESP32 + SX1278) ~~LoRa~~> [inny BEACON] ~~LoR
 - **Zgłoszenie:** telefon łączy się z siecią „SIEĆ AWARYJNA - <numer beacona>”, system otwiera stronę logowania, a ona prowadzi do formularza HTTPS (tylko tam przeglądarka daje pozycję GPS telefonu). Beacon wysyła zgłoszenie przez LoRa i ponawia, aż centrala potwierdzi.
 - **Odpowiedź:** operator odpisuje w panelu, centrala ponawia odpowiedź, aż beacon ją potwierdzi, a beacon pokazuje ją na telefonie. Panel widzi, czy odpowiedź dotarła i czy została odczytana.
 - **Przekazywanie:** beacon, który nie słyszy centrali, sam wysyła przez innego beacona (do 3 przeskoków). Każdy beacon dalej ma własne Wi-Fi i formularz.
+- **Czysta karta:** 5 szybkich kliknięć w „SOS” w panelu centrali czyści historię w centrali, w beaconach i na telefonach (np. przed prezentacją).
 - **Rozstawianie dronem:** po włączeniu beacon przez 20 minut jest w trybie lotu i wysyła sygnał życia co 10 s. Dron niesie go od centrali. Gdy sygnał w powietrzu spadnie do -90 dBm (gorszy kierunek, mediana 3 pomiarów), panel pokazuje czerwony pasek „ROZSTAW WĘZEŁ” z dźwiękiem. Próg ma zapas na spadek sygnału o 20–30 dB po położeniu beacona na ziemi. Pilot zwalnia beacon przyciskiem na aparaturze (kanał 8), a ESP32-S3 na dronie otwiera serwo. Szczegóły w `PROTOCOL.md`.
 
 ## Sprzęt

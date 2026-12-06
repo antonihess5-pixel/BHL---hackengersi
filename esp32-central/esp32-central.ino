@@ -17,6 +17,9 @@
 // A drone carries a beacon out in flight mode (a heartbeat every 10 s). When its link gets as weak
 // as DEPLOY_RSSI, the panel tells the operator to put the beacon down ("Rozstaw wezel").
 //
+// History reset (clean slate before a presentation): a hidden control in the panel calls /api/reset,
+// see apiReset().
+//
 // Wire format and API: see ../esp32-portal/PROTOCOL.md. Libraries: LoRa (Sandeep Mistry),
 // ArduinoJson 7. Board: "ESP32 Dev Module", default partition scheme. Same LoRa wiring as the node.
 //
@@ -164,6 +167,7 @@ struct Reply {
 };
 Reply replies[MAX_REPLIES];
 uint32_t seqCounter = 1;
+uint32_t resetGen = 0;            // number of the last history reset (/gen.txt), 0 = never; see apiReset()
 bool loraOk = false;
 bool replaying = false;
 uint32_t txAllowedAt = 0;
@@ -551,7 +555,7 @@ void handlePacket(const char *raw, int rssi, float snr) {
       queuePacket(String("G|") + f[1] + "|" + f[2] + "|" + f[3] + "|" + f[4], 150);   // confirm every copy
     }
   } else if (strcmp(f[0], "H") == 0 && n >= 5) {
-    // H|node|phones|uptimeMin|pending|downRssi|downSnr|flightLeft|route
+    // H|node|phones|uptimeMin|pending|downRssi|downSnr|flightLeft|resetGen|route
     // downRssi/downSnr are empty when the node has not heard the centre lately. The answer
     // P|node|rssi|snr|epoch tells the node how well it is heard (link quality both ways) and the time.
     node->clients = atoi(f[2]);
@@ -560,10 +564,13 @@ void handlePacket(const char *raw, int rssi, float snr) {
     node->hasDown = n >= 7 && strlen(f[5]) && strlen(f[6]);
     if (node->hasDown) { node->downRssi = atoi(f[5]); node->downSnr = atof(f[6]); }
     node->flightLeft = n >= 8 ? strtoul(f[7], NULL, 10) : 0;
+    // The beacon missed a history reset (off or out of reach at the time): send it again.
+    if (n >= 10 && resetGen && strtoul(f[8], NULL, 10) < resetGen)
+      queuePacket(String("X|") + f[1] + "|" + resetGen, 300);
     // Route: "0//bars" straight, "hops/parent/bars" through beacon parent.
-    if (n >= 9 && f[8][0] >= '0' && f[8][0] <= '9') {
-      node->hops = atoi(f[8]);
-      char *a = strchr(f[8], '/'), *b = a ? strchr(a + 1, '/') : NULL;
+    if (n >= 10 && f[9][0] >= '0' && f[9][0] <= '9') {
+      node->hops = atoi(f[9]);
+      char *a = strchr(f[9], '/'), *b = a ? strchr(a + 1, '/') : NULL;
       node->via[0] = 0;
       if (node->hops && a) { if (b) *b = 0; copyField(node->via, a + 1, 5); }
       node->routeBars = b ? atoi(b + 1) : -1;
@@ -837,6 +844,7 @@ void apiState() {
   doc["sf"] = LORA_SF;
   doc["txDbm"] = LORA_TX_DBM;
   doc["deployRssi"] = DEPLOY_RSSI;
+  doc["gen"] = resetGen;                     // the panel reloads when it changes
   JsonArray reps = doc["reports"].to<JsonArray>();
   for (auto &r : reports) {
     if (!r.used || r.seq < since) continue;
@@ -918,6 +926,36 @@ void apiReply() {
   r->seq = seqCounter++;
   appendLog(replyLogLine(*x));
   sendJson(200, String("{\"ok\":true,\"n\":") + x->n + "}");
+}
+
+// POST /api/reset {"confirm":"RESET"}: clean slate before a presentation. Clears every report, reply
+// and follow-up, the report log and the radio log; the beacon list stays. The reset number goes up
+// (/gen.txt) and every beacon gets X|node|number: it clears its reports and replies, and its phones
+// clear their history when /api/status shows the new number. A beacon that was off or out of reach
+// gets X after its next heartbeat (the heartbeat carries its number).
+void loadResetGen() {
+  File f = LittleFS.open("/gen.txt", "r");
+  if (!f) return;
+  resetGen = strtoul(f.readString().c_str(), NULL, 10);
+  f.close();
+}
+
+void apiReset() {
+  JsonDocument doc;
+  if (!parseBody(doc)) return;
+  if (strcmp(doc["confirm"] | "", "RESET") != 0) { sendJson(400, "{\"ok\":false,\"error\":\"confirm\"}"); return; }
+  memset(reports, 0, sizeof(reports));
+  memset(replies, 0, sizeof(replies));
+  memset(followups, 0, sizeof(followups));
+  for (const char *path : {"/log.txt", "/log.tmp", "/radio.txt", "/radio.old"}) LittleFS.remove(path);
+  resetGen = max<uint32_t>(resetGen + 1, epochNow());
+  File f = LittleFS.open("/gen.txt", "w");
+  if (f) { f.print(resetGen); f.close(); }
+  seqCounter++;
+  radioLog("RESET", String("historia wyczyszczona, numer resetu ") + resetGen);
+  for (auto &n : nodes)                      // the rest get it after their next heartbeat
+    if (n.used && txqCount < TXQ_LEN / 2) queuePacket(String("X|") + n.id + "|" + resetGen, 300);
+  sendJson(200, String("{\"ok\":true,\"gen\":") + resetGen + "}");
 }
 
 // POST /api/flight {node, minutes}: flight mode on the node for that long (0 = end it now). The
@@ -1053,6 +1091,7 @@ void setup() {
   tzset();
   if (!LittleFS.begin(true)) Serial.println("BLAD: pamiec plikow (LittleFS) nie dziala");
   int restored = replayLog();
+  loadResetGen();
 
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
@@ -1063,6 +1102,7 @@ void setup() {
   server.on("/api/status", HTTP_POST, apiSetState);
   server.on("/api/time", HTTP_POST, apiTime);
   server.on("/api/flight", HTTP_POST, apiFlight);
+  server.on("/api/reset", HTTP_POST, apiReset);
   server.on("/api/radiolog", HTTP_GET, apiRadioLog);
   // "/" explicitly: serveStatic in this core looks for index.htm, not index.html.
   server.on("/", HTTP_GET, []() {

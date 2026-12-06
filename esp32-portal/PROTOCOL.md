@@ -109,6 +109,7 @@ Statusy: `queued` (czeka na nadanie), `sent` (nadane radiem, `tries` prób), `ac
 - `POST /api/status {key, state}` zmienia status zgłoszenia: `new`, `accepted`, `progress` albo `closed`.
 - `POST /api/time {ms}` ustawia zegar centrali z przeglądarki operatora. ESP32 nie ma zegara RTC.
 - `GET /api/radiolog` zwraca log radiowy jako tekst. W panelu otwiera go przycisk „Log radiowy”.
+- `POST /api/reset {"confirm":"RESET"}` czyści historię całego systemu (patrz „Reset historii przed prezentacją”). `GET /api/state` ma `gen`, numer ostatniego resetu: panel przeładowuje się, gdy się zmieni.
 - `POST /api/flight {node, minutes}` włącza tryb lotu na węźle na tyle minut (0 = wyłącza). Węzeł dostaje polecenie w odpowiedzi na najbliższy sygnał życia.
 - W `GET /api/state` jest `deployRssi` (próg alarmu „Rozstaw węzeł”, dBm), a każdy węzeł ma: `rssi`, `snr` (jak centrala go słyszy), `downRssi`, `downSnr` (jak on słyszy centralę albo pośrednika), `flightLeft` (sekundy trybu lotu), `flightPending`, `linkRssi` (mediana pomiarów w locie albo null), `deploy` (alarm włączony), `via` (numer pośrednika albo null), `hops`, `routeBars` (kreski węzła, -1 nieznane).
 
@@ -129,7 +130,8 @@ Centrala zapisuje każdy pakiet, który nadała albo odebrała ze swojej sieci, 
 - `ROZSTAW`: alarm „Rozstaw węzeł” włączony albo wyłączony (patrz „Tryb lotu i rozstawianie węzła”).
 - Czas jest polski. Dopóki nikt nie otworzył panelu po starcie centrali, ESP32 nie zna daty. Wtedy w logu jest czas od uruchomienia, np. `+00:05:12`.
 - Po przekroczeniu 200 KB plik przechodzi do `/radio.old`, a poprzedni `/radio.old` jest usuwany. W pamięci zostaje ok. 400 KB, czyli kilka dni ruchu.
-- `upload-fs.sh` centrali najpierw odczytuje z płytki `/log.txt`, `/radio.txt` i `/radio.old`, a potem wgrywa je razem z nowymi plikami panelu.
+- `upload-fs.sh` centrali najpierw odczytuje z płytki `/log.txt`, `/radio.txt`, `/radio.old` i `/gen.txt` (numer resetu), a potem wgrywa je razem z nowymi plikami panelu.
+- `RESET`: historia wyczyszczona z panelu, z numerem resetu.
 
 ## Pakiety LoRa
 
@@ -145,9 +147,10 @@ Tekst UTF-8, pola rozdzielone `|`, a na końcu 4 bajty podpisu (patrz niżej). F
 | `W` centrala wie o odczycie | centrala → węzeł | `W\|12313\|A3F1\|4\|1` |
 | `F` wiadomość telefonu nr n | węzeł → centrala | `F\|12313\|A3F1\|4\|1\|woda dalej rośnie` |
 | `G` centrala ma wiadomość n | centrala → węzeł | `G\|12313\|A3F1\|4\|1` |
-| `H` heartbeat | węzeł → centrala | `H\|12313\|2\|42\|0\|-57\|9.5\|1184\|0//4` (telefony, minuty pracy, zgłoszenia w kolejce, jak węzeł słyszy centralę albo pośrednika: RSSI i SNR, puste gdy nie słyszał; sekundy trybu lotu, 0 = zwykły; trasa: `0//kreski` bezpośrednio albo `przeskoki/pośrednik/kreski`) |
+| `H` heartbeat | węzeł → centrala | `H\|12313\|2\|42\|0\|-57\|9.5\|1184\|0\|0//4` (telefony, minuty pracy, zgłoszenia w kolejce, jak węzeł słyszy centralę albo pośrednika: RSSI i SNR, puste gdy nie słyszał; sekundy trybu lotu, 0 = zwykły; numer ostatniego resetu historii; trasa: `0//kreski` bezpośrednio albo `przeskoki/pośrednik/kreski`) |
 | `P` jak centrala słyszy węzeł | centrala → węzeł | `P\|12313\|-58\|13.0\|1796558400` (odpowiedź na każdy `H` słyszany bezpośrednio: RSSI, SNR i czas uniksowy, gdy centrala ma ustawiony zegar) |
 | `T` tryb lotu | centrala → węzeł | `T\|12313\|flight\|1200` (sekundy, 0 = koniec; wysyłane po każdym `H`, aż węzeł zgłosi zmianę) |
+| `X` reset historii | centrala → węzeł | `X\|12313\|1796558400` (numer resetu; wysyłany po każdym `H` z mniejszym numerem) |
 | `U` do pośrednika | węzeł → węzeł | `U\|51376\|12313\|3\|<pakiet>` (pośrednik, nadawca, ile przeskoków jeszcze wolno) |
 | `Y` przekazane do centrali | węzeł → centrala | `Y\|51376\|12313\|<pakiet>` (pośrednik, który słyszy centralę; nadawca) |
 | `Q` od centrali przez pośrednika | centrala → węzeł | `Q\|51376\|<pakiet>` (jedno opakowanie na każdy przeskok, zewnętrzne dla pośrednika najbliżej centrali) |
@@ -207,6 +210,14 @@ Treść zgłoszeń, w tym pozycja GPS, nie jest szyfrowana. Podpis chroni przed 
 - Dron zanosi włączony węzeł w teren. Centrala po każdym sygnale życia bierze gorszy kierunek łącza (jak centrala słyszy węzeł i jak węzeł słyszy centralę; za pośrednikiem: jak węzeł słyszy pośrednika) i medianę 3 ostatnich pomiarów. Gdy mediana spadnie do **-90 dBm** (`DEPLOY_RSSI` w `esp32-central.ino`), panel pokazuje czerwony pasek „ROZSTAW WĘZEŁ” z dźwiękiem, a log radiowy linię `ROZSTAW`. Alarm gaśnie, gdy sygnał wróci powyżej -86 dBm (dron zawrócił) albo operator kliknie „Węzeł rozstawiony – wyłącz tryb lotu”.
 - Dlaczego -90 dBm: pomiar jest w powietrzu, a węzeł położony na ziemi traci jeszcze ok. 20–30 dB. Granica odbioru przy SF10 to SNR -15 dB, czyli ok. -123 dBm przy szumie -108 dBm zmierzonym w mieście. -90 dBm w powietrzu daje na ziemi ok. -110…-120 dBm, z zapasem na zaniki.
 - Okno „Rozstawienie węzła” w panelu pokazuje sygnał teraz, wykres ostatnich pomiarów z progiem i przyciski trybu lotu.
+
+## Reset historii przed prezentacją
+
+Ukryty przycisk w panelu centrali: **5 szybkich kliknięć w czerwone „SOS”** w lewym górnym rogu, potem potwierdzenie. Tego nie da się cofnąć.
+
+- Centrala kasuje wszystkie zgłoszenia, odpowiedzi i wiadomości, `/log.txt` i log radiowy. Lista beaconów zostaje. Numer resetu rośnie (czas uniksowy, zapisany w `/gen.txt`), otwarte panele same się przeładowują.
+- Każdy beacon dostaje `X|beacon|numer`: kasuje zgłoszenia, odpowiedzi i wiadomości, zapisuje numer w `/gen.txt` i podaje go w sygnale życia. Beacon, który był wyłączony albo poza zasięgiem, dostaje `X` po swoim najbliższym sygnale życia z niższym numerem. Log z testu w terenie (`/log.txt` beacona) zostaje, z linią `RESET`.
+- Telefon widzi nowy numer w `/api/status` (`gen`) i kasuje swoją historię, zanim cokolwiek wyśle ponownie. Telefon z historią sprzed tej funkcji (bez numeru) też zostaje wyczyszczony.
 
 ## Przekazywanie przez innego beacona
 

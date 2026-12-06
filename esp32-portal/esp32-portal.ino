@@ -156,6 +156,9 @@ bool loraOk = false;
 uint32_t txAllowedAt = 0;     // duty-cycle gate
 uint32_t nextHeartbeatAt = 0;
 uint32_t flightUntil = 0;                 // millis() when flight mode ends; 0 = off
+// Number of the last history reset from the centre (X packet), kept in /gen.txt. The heartbeat and
+// /api/status carry it: the centre resends X to a beacon that missed it, phones clear their history.
+uint32_t resetGen = 0;
 
 // Link quality to the centre, both directions. "down": how well this node hears the centre (any
 // packet from it). "up": how well the centre hears this node, from the P answer to each heartbeat.
@@ -651,7 +654,7 @@ void updateRoute() {
 const char *routeOfHeartbeat(const char *h) {
   int bars = 0;
   for (const char *p = h; *p; p++) if (*p == '|') bars++;
-  return bars >= 8 ? strrchr(h, '|') + 1 : NULL;
+  return bars >= 9 ? strrchr(h, '|') + 1 : NULL;
 }
 
 // Without GPS the lat, lon and acc fields are empty: M|node|from|id|code|people|injured||||loc|name|text
@@ -852,6 +855,20 @@ void handlePacket(char *pkt, const char *from) {
                                   (millis() - fu->createdAt) / 1000.0);
     if (fu) fu->acked = true;
     xSemaphoreGive(lock);
+  } else if (strcmp(f[0], "X") == 0 && n >= 3) {  // X|node|number : the centre cleared the history
+    uint32_t gen = strtoul(f[2], NULL, 10);
+    if (gen > resetGen) {
+      xSemaphoreTake(lock, portMAX_DELAY);
+      memset(reports, 0, sizeof(reports));
+      memset(followups, 0, sizeof(followups));
+      memset(replies, 0, sizeof(replies));
+      resetGen = gen;
+      xSemaphoreGive(lock);
+      File fl = LittleFS.open("/gen.txt", "w");
+      if (fl) { fl.print(gen); fl.close(); }
+      logLine("RESET historii z centrali (numer %lu)", (unsigned long)gen);
+      nextHeartbeatAt = millis() + 1000;     // tell the centre soon, so it stops sending X
+    }
   } else if (strcmp(f[0], "T") == 0 && n >= 4) {  // T|node|flight|seconds : flight mode on (0 = off)
     uint32_t sec = strtoul(f[3], NULL, 10);
     flightUntil = sec ? millis() + min<uint32_t>(sec, 7200) * 1000 : 0;
@@ -939,7 +956,7 @@ void dispatchPacket(char *buf, int rssi, float snr, const char *from) {
     if (!from && !forMe) heardNeighbour(id, rssi, snr, routeOfHeartbeat(buf));
     return;
   }
-  // From the centre (straight, or handed down by a relay): A R W G T P.
+  // From the centre (straight, or handed down by a relay): A R W G T P X.
   if (!forMe) return;
   // Link quality of the route in use: straight packets when direct, the relay's when relayed.
   if (strchr("ARGWPT", type) && (from ? !strcmp(from, parentId) : !parentId[0]))
@@ -1025,12 +1042,14 @@ void serviceRadio() {
     char hb[96], down[24] = "|", route[24];
     routeField(route, sizeof(route));
     if (linkFresh(linkDown)) snprintf(down, sizeof(down), "%d|%.1f", linkDown.rssi, linkDown.snr);
-    // H|node|phones|uptime min|undelivered|centre rssi|centre snr|flight s left|route
+    // H|node|phones|uptime min|undelivered|centre rssi|centre snr|flight s left|reset number|route
     //   centre rssi/snr: how well we hear the centre, or our relay (empty when not lately)
     //   flight s left:   0 = normal mode, one heartbeat a minute
+    //   reset number:    last history reset from the centre (X)
     //   route:           see the relay section
-    snprintf(hb, sizeof(hb), "H|%s|%d|%lu|%d|%s|%lu|%s", nodeId, WiFi.softAPgetStationNum(), millis() / 60000, pending,
-             down, flight ? (unsigned long)((flightUntil - millis()) / 1000) : 0UL, route);
+    snprintf(hb, sizeof(hb), "H|%s|%d|%lu|%d|%s|%lu|%lu|%s", nodeId, WiFi.softAPgetStationNum(), millis() / 60000,
+             pending, down, flight ? (unsigned long)((flightUntil - millis()) / 1000) : 0UL, (unsigned long)resetGen,
+             route);
     // Through a relay, every DIRECT_PROBE_EVERY-th heartbeat goes straight: if the centre answers, we
     // can move back to it.
     hbCount++;
@@ -1295,6 +1314,7 @@ esp_err_t apiStatus(httpd_req_t *req) {
   doc["node"]["lora"] = loraOk;
   doc["node"]["clients"] = WiFi.softAPgetStationNum();
   doc["node"]["bars"] = linkBars();
+  doc["gen"] = resetGen;                   // the page clears its history when this goes up
   JsonArray msgs = doc["messages"].to<JsonArray>();
   JsonArray reps = doc["replies"].to<JsonArray>();
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -1550,6 +1570,7 @@ void setup() {
   String forced = readFile("/beacon.txt");
   forced.trim();
   if (forced.length() == 5 && forced.toInt() >= 10000) forced.toCharArray(nodeId, sizeof(nodeId));
+  resetGen = strtoul(readFile("/gen.txt").c_str(), NULL, 10);
   apSsid = String(AP_SSID_PREFIX) + nodeId;   // 22 bytes in UTF-8, SSID limit is 32
   idfVprintf = esp_log_set_vprintf(idfLogHook);
   logLine("==== START beacon %s, program z %s %s, powod restartu: %s", nodeId, __DATE__, __TIME__,

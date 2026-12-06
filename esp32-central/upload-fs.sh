@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Build a LittleFS image from data/ (operator panel) and flash it to the central ESP32.
 # Usage: ./upload-fs.sh [port] [--wipe]   (default /dev/ttyUSB0)
-# Stored reports (/log.txt) and the radio log (/radio.txt, /radio.old) are read from the board first
+# Stored reports (/log.txt), the radio log (/radio.txt, /radio.old) and the reset number (/gen.txt) are read from the board first
 # and written back with the new panel files. --wipe starts with an empty filesystem instead.
 # Slow or flaky USB cable: BAUD=230400 ./upload-fs.sh ...
 # Uses mklittlefs and esptool shipped with the esp32 Arduino core.
@@ -48,7 +48,7 @@ if [ "$WIPE" = 0 ]; then
   "${RUN[@]}" --chip esp32 --port "$PORT" --baud "${BAUD:-921600}" read_flash "$OFFSET" "$SIZE" "$TMP/old.bin" >/dev/null
   mkdir "$TMP/old"
   if "$MKLFS" -u "$TMP/old" -b 4096 -p 256 -s "$((SIZE))" "$TMP/old.bin" >/dev/null 2>&1; then
-    for f in log.txt radio.txt radio.old; do
+    for f in log.txt radio.txt radio.old gen.txt; do
       [ -f "$TMP/old/$f" ] && cp "$TMP/old/$f" "$TMP/img/$f" && echo "  kept /$f ($(wc -c < "$TMP/old/$f") bytes)"
     done
   else

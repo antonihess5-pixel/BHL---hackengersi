@@ -16,7 +16,7 @@ button { font: inherit; }
   background: var(--ink); color: #fff;
 }
 .brand { display: flex; align-items: center; gap: 12px; }
-.mark { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 8px; background: var(--red); font-weight: 900; font-size: 13px; }
+.mark { display: grid; place-items: center; width: 40px; height: 40px; border-radius: 8px; background: var(--red); font-weight: 900; font-size: 13px; user-select: none; }
 .top h1 { margin: 0; font-size: 1.1rem; }
 .top p { margin: 0; font-size: .8rem; color: #9ca3af; }
 .stats { display: flex; gap: 10px; margin-left: auto; }
