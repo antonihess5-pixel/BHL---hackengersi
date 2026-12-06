@@ -80,6 +80,7 @@ Bez GPS pola `lat`, `lon` i `acc` są pominięte, a `loc` jest wymagane (inaczej
 Odpowiedź: `{"ok":true,"status":"queued"}`. Ponowne wysłanie tego samego `from` + `id` nie tworzy duplikatu.
 
 - `503 {"ok":false,"error":"node full"}`: wszystkie 24 miejsca zajmują niedostarczone zgłoszenia. Węzeł nigdy nie usuwa niedostarczonego zgłoszenia, żeby zrobić miejsce.
+- `429 {"ok":false,"error":"too many open reports"}`: ten telefon (adres IP) ma już 3 niepotwierdzone przez centralę zgłoszenia. Jeden telefon nie zapełni węzła. Telefon trzyma zgłoszenie i ponawia przy kolejnym odpytaniu.
 
 `GET /api/status?from=A3F1`
 

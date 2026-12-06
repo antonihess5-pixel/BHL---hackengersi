@@ -407,6 +407,10 @@
     return h < 48 ? h + ' h ' + (min % 60) + ' min' : Math.floor(h / 24) + ' dni';
   }
 
+  // Last known online state per beacon: a change is announced, so the operator notices a beacon
+  // that went silent (battery, moved out of range) even with the list closed.
+  var beaconWasOnline = {};
+
   function renderBeacons() {
     var now = serverNowMs + (Date.now() - serverSeenAt);
     var off = 0;
@@ -416,6 +420,9 @@
       var age = Math.max(0, now - n.lastMs);
       var online = age <= NODE_STALE_MS;
       if (!online) off++;
+      if (beaconWasOnline[n.id] === true && !online) toast('Beacon ' + n.id + ': brak sygnału (ostatni ' + ago(age) + '). Sprawdź zasilanie i zasięg.');
+      if (beaconWasOnline[n.id] === false && online) toast('Beacon ' + n.id + ' znowu nadaje.');
+      beaconWasOnline[n.id] = online;
       var open = Object.keys(reports).filter(function (k) {
         return reports[k].node === n.id && reports[k].state !== 'closed';
       }).length;
@@ -430,8 +437,11 @@
       var grid = li.querySelector('.beacon-grid');
       [
         ['Ostatni sygnał', ago(age)],
-        ['Centrala słyszy beacon', n.rssi + ' dBm · SNR ' + n.snr.toFixed(1)],
-        ['Beacon słyszy centralę', n.downRssi == null ? 'brak danych' : n.downRssi + ' dBm · SNR ' + n.downSnr.toFixed(1)],
+        // Behind a relay: the centre does not hear this beacon itself, the relay passes its packets on.
+        n.via ? ['Łączność', 'przez beacon ' + n.via + (n.hops > 1 ? ' (' + n.hops + ' przeskoki)' : '')]
+              : ['Centrala słyszy beacon', n.rssi + ' dBm · SNR ' + n.snr.toFixed(1)],
+        [n.via ? 'Beacon słyszy pośrednika' : 'Beacon słyszy centralę',
+          n.downRssi == null ? 'brak danych' : n.downRssi + ' dBm · SNR ' + n.downSnr.toFixed(1)],
         ['Telefony w sieci', String(n.clients)],
         ['Czeka na wysłanie', String(n.pending)],
         ['Otwarte zgłoszenia', String(open)],

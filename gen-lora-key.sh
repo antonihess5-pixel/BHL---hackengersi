@@ -3,17 +3,19 @@
 # Packets without a valid tag made with this key are dropped, so other LoRa devices
 # nearby (and anyone without the key) cannot inject reports, ACKs or replies.
 #
-# Writes esp32-portal/lora_key.h and esp32-central/lora_key.h (gitignored).
+# Writes lora_key.h (gitignored) into every sketch folder: esp32-portal, esp32-central and the
+# drone-GPS version in drone-gps/ (beacon, centre, drone).
 # All boards of one network must be built with the SAME file: generate it once,
 # then share it privately with the team (not through git). Re-run with --force
 # only to start a new network; all boards must then be reflashed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 A="$ROOT/esp32-portal/lora_key.h"
-B="$ROOT/esp32-central/lora_key.h"
+COPIES=("$ROOT/esp32-central" "$ROOT/drone-gps/esp32-portal" "$ROOT/drone-gps/esp32-central" "$ROOT/drone-gps/esp32-drone-gps")
+copy_key() { for d in "${COPIES[@]}"; do [ -d "$d" ] && cp "$A" "$d/lora_key.h"; done; }
 if [ -f "$A" ] && [ "${1:-}" != "--force" ]; then
-  echo "Key exists: $A (copying it to the central unit). Use --force for a new network."
-  cp "$A" "$B"
+  echo "Key exists: $A (copying it to the other sketches). Use --force for a new network."
+  copy_key
   exit 0
 fi
 umask 077
@@ -24,5 +26,5 @@ umask 077
   head -c 32 /dev/urandom | od -An -tx1 -v | sed 's/ \([0-9a-f][0-9a-f]\)/0x\1, /g; s/^/ /'
   echo "};"
 } > "$A"
-cp "$A" "$B"
-echo "Created $A and $B"
+copy_key
+echo "Created $A and copied it to the other sketches"

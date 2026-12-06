@@ -31,7 +31,7 @@
 
   // One radio packet carries the place, the name and the message: together at most TOTAL bytes
   // (Polish letters take 2). Each field also has its own cap (data-cap). Same limits as the firmware.
-  var TOTAL = 190;
+  var TOTAL = 170;   // = LIM_TOTAL on the beacon (room for the relay wrapper)
   var FOLLOW_CAP = 160;
 
   var GPS_GOOD_M = 50;          // accuracy considered good
@@ -431,7 +431,12 @@
       .then(function (res) {
         inflight = false;
         if (res.ok && m.status === 'sending') { m.status = res.status || 'queued'; save(); renderHistory(); }
-        // 503 node full: the next poll tries again.
+        // 429: this phone already has several reports waiting for the centre; 503 node full.
+        // Either way the next poll tries again, the report stays on the phone.
+        if (res.httpStatus === 429 && !m.limitShown) {
+          m.limitShown = true;
+          toast('Twoje poprzednie zgłoszenia czekają jeszcze na centralę. To wyślę, gdy centrala je potwierdzi.');
+        }
       })
       .catch(function () {
         inflight = false;
