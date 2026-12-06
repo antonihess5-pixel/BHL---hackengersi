@@ -31,12 +31,14 @@
 
   // One radio packet carries the place, the name and the message: together at most TOTAL bytes
   // (Polish letters take 2). Each field also has its own cap (data-cap). Same limits as the firmware.
-  var TOTAL = 190;
+  var TOTAL = 170;   // = LIM_TOTAL on the beacon (room for the relay wrapper)
   var FOLLOW_CAP = 160;
 
   var GPS_GOOD_M = 50;          // accuracy considered good
   var POLL_MS = 4000;
-  var STORE_KEY = 'sos.v2';
+  // Changing the key starts every phone with an empty history (and a new device id).
+  var STORE_KEY = 'sos.v3';
+  try { localStorage.removeItem('sos.v2'); } catch (e) {}
   var THEME_KEY = 'sos.theme';
 
   var $ = function (id) { return document.getElementById(id); };

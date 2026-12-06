@@ -165,9 +165,14 @@ textarea:focus { outline: none; border-color: var(--blue); }
   .grid { grid-template-columns: 1fr; }
 }
 
-/* ---------- drone drop assistant ---------- */
+/* ---------- deploying a beacon with a drone (drone.js) ---------- */
 button.top-btn { background: transparent; cursor: pointer; font-family: inherit; }
 .top-btn.dark { color: var(--ink); border-color: var(--line); background: var(--bg); }
+.top-btn.dark:disabled { opacity: .45; cursor: default; }
+.deploy-alert { position: fixed; top: 0; left: 0; right: 0; z-index: 45; padding: 14px 18px; border: 0;
+                background: var(--red); color: #fff; font: inherit; font-size: 1.1rem; font-weight: 900; letter-spacing: .3px;
+                cursor: pointer; animation: apulse 1s ease-in-out infinite; }
+@keyframes apulse { 50% { background: #7f1d1d; } }
 .drone-back { position: fixed; inset: 0; z-index: 40; display: grid; place-items: start center; padding: 40px 16px;
               background: rgba(17,24,39,.55); overflow-y: auto; }
 .drone { width: min(860px, 100%); padding: 18px 20px 20px; border-radius: 14px; background: var(--card); box-shadow: 0 20px 50px rgba(0,0,0,.35); }
@@ -179,9 +184,9 @@ button.top-btn { background: transparent; cursor: pointer; font-family: inherit;
 .verdict-main { font-size: 1.9rem; font-weight: 900; letter-spacing: .3px; }
 .verdict-sub { margin-top: 4px; font-size: .95rem; }
 .verdict[data-level="ok"]   { background: var(--green-soft); border-color: #86efac; color: #14532d; }
-.verdict[data-level="warn"] { background: #fef3c7; border-color: #f59e0b; color: #78350f; animation: dpulse 1.2s ease-in-out infinite; }
-.verdict[data-level="bad"]  { background: #fee2e2; border-color: #ef4444; color: #7f1d1d; }
-@keyframes dpulse { 50% { box-shadow: 0 0 0 6px rgba(245,158,11,.25); } }
+.verdict[data-level="warn"] { background: #fef3c7; border-color: #f59e0b; color: #78350f; }
+.verdict[data-level="bad"]  { background: #fee2e2; border-color: #ef4444; color: #7f1d1d; animation: dpulse 1.2s ease-in-out infinite; }
+@keyframes dpulse { 50% { box-shadow: 0 0 0 6px rgba(239,68,68,.3); } }
 .drone-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
 @media (max-width: 700px) { .drone-grid { grid-template-columns: 1fr; } }
 .dbox { padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line); }
@@ -195,9 +200,3 @@ button.top-btn { background: transparent; cursor: pointer; font-family: inherit;
 .kv dt { color: var(--muted); } .kv dd { margin: 0; font-weight: 600; font-variant-numeric: tabular-nums; }
 .flight { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 12px; font-size: .85rem; }
 .flight span { flex-basis: 100%; font-weight: 600; }
-.dset { margin-top: 12px; }
-.dset summary { cursor: pointer; font-weight: 700; }
-.dset-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 10px; }
-@media (max-width: 700px) { .dset-grid { grid-template-columns: 1fr 1fr; } }
-.dset label { display: flex; flex-direction: column; gap: 4px; font-size: .8rem; color: var(--muted); }
-.dset input { font: inherit; font-size: 1rem; padding: 6px 8px; border-radius: 8px; border: 1px solid var(--line); color: var(--ink); }

@@ -3,18 +3,17 @@
 # Packets without a valid tag made with this key are dropped, so other LoRa devices
 # nearby (and anyone without the key) cannot inject reports, ACKs or replies.
 #
-# Writes lora_key.h (gitignored) into every sketch folder: esp32-portal, esp32-central and the
-# drone-GPS version in drone-gps/ (beacon, centre, drone).
+# Writes lora_key.h (gitignored) into both sketch folders: esp32-portal and esp32-central.
 # All boards of one network must be built with the SAME file: generate it once,
 # then share it privately with the team (not through git). Re-run with --force
 # only to start a new network; all boards must then be reflashed.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 A="$ROOT/esp32-portal/lora_key.h"
-COPIES=("$ROOT/esp32-central" "$ROOT/drone-gps/esp32-portal" "$ROOT/drone-gps/esp32-central" "$ROOT/drone-gps/esp32-drone-gps")
+COPIES=("$ROOT/esp32-central")
 copy_key() { for d in "${COPIES[@]}"; do [ -d "$d" ] && cp "$A" "$d/lora_key.h"; done; }
 if [ -f "$A" ] && [ "${1:-}" != "--force" ]; then
-  echo "Key exists: $A (copying it to the other sketches). Use --force for a new network."
+  echo "Key exists: $A (copying it to esp32-central). Use --force for a new network."
   copy_key
   exit 0
 fi
@@ -27,4 +26,4 @@ umask 077
   echo "};"
 } > "$A"
 copy_key
-echo "Created $A and copied it to the other sketches"
+echo "Created $A and copied it to esp32-central"

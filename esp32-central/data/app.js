@@ -437,12 +437,16 @@
       var grid = li.querySelector('.beacon-grid');
       [
         ['Ostatni sygnał', ago(age)],
-        ['Centrala słyszy beacon', n.rssi + ' dBm · SNR ' + n.snr.toFixed(1)],
-        ['Beacon słyszy centralę', n.downRssi == null ? 'brak danych' : n.downRssi + ' dBm · SNR ' + n.downSnr.toFixed(1)],
+        // Behind a relay: the centre does not hear this beacon itself, the relay passes its packets on.
+        n.via ? ['Łączność', 'przez beacon ' + n.via + (n.hops > 1 ? ' (' + n.hops + ' przeskoki)' : '')]
+              : ['Centrala słyszy beacon', n.rssi + ' dBm · SNR ' + n.snr.toFixed(1)],
+        [n.via ? 'Beacon słyszy pośrednika' : 'Beacon słyszy centralę',
+          n.downRssi == null ? 'brak danych' : n.downRssi + ' dBm · SNR ' + n.downSnr.toFixed(1)],
         ['Telefony w sieci', String(n.clients)],
         ['Czeka na wysłanie', String(n.pending)],
         ['Otwarte zgłoszenia', String(open)],
-        ['Czas pracy', uptime(n.uptimeMin)]
+        ['Czas pracy', uptime(n.uptimeMin)],
+        ['Tryb lotu', !n.flightLeft ? 'wyłączony' : n.deploy ? 'ROZSTAW WĘZEŁ' : 'zostało ' + Math.ceil(n.flightLeft / 60) + ' min']
       ].forEach(function (row) {
         var label = document.createElement('span');
         label.textContent = row[0];

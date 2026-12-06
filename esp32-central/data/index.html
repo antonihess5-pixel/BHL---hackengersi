@@ -33,10 +33,11 @@
         <p class="beacons-empty" id="beacons-empty">Żaden beacon jeszcze się nie zgłosił od startu centrali.</p>
       </div>
     </div>
-    <button type="button" class="top-btn" id="drone-btn">Zrzut dronem</button>
+    <button type="button" class="top-btn" id="drone-btn">Rozstawienie węzła</button>
     <a class="top-btn" href="/api/radiolog" target="_blank" rel="noopener">Log radiowy</a>
   </div>
 </header>
+<button type="button" class="deploy-alert" id="deploy-alert" hidden></button>
 
 <div class="layout">
   <aside class="side">
@@ -140,7 +141,7 @@
 <div class="drone-back" id="drone" hidden>
   <section class="drone" role="dialog" aria-modal="true" aria-labelledby="drone-h">
     <div class="drone-top">
-      <h2 id="drone-h">Zrzut beacona dronem</h2>
+      <h2 id="drone-h">Rozstawienie węzła dronem</h2>
       <select id="drone-node" aria-label="Beacon"></select>
       <button type="button" class="drone-x" id="drone-close" aria-label="Zamknij">×</button>
     </div>
@@ -152,43 +153,29 @@
 
     <div class="drone-grid">
       <div class="dbox">
-        <h3>Prognoza po postawieniu na ziemi</h3>
-        <div class="big" id="d-margin">—</div>
-        <div class="muted small" id="d-margin-sub">zapas sygnału ponad próg odbioru</div>
+        <h3>Sygnał w powietrzu</h3>
+        <div class="big" id="d-link">—</div>
+        <div class="muted small">gorszy kierunek, mediana 3 ostatnich pomiarów</div>
         <svg class="spark" id="d-spark" viewBox="0 0 300 70" preserveAspectRatio="none" aria-hidden="true"></svg>
-        <div class="muted small">ostatnie pomiary · linia przerywana = wymagany zapas</div>
+        <div class="muted small">ostatnie pomiary · linia przerywana = próg rozstawienia</div>
       </div>
       <div class="dbox">
-        <h3>Teraz, w powietrzu</h3>
+        <h3>Ostatni pomiar</h3>
         <dl class="kv">
-          <dt>Centrala słyszy beacon</dt><dd id="d-up">—</dd>
-          <dt>Beacon słyszy centralę</dt><dd id="d-down">—</dd>
-          <dt>Ostatni pomiar</dt><dd id="d-age">—</dd>
-          <dt>Strata po postawieniu</dt><dd id="d-pen">—</dd>
-          <dt>Najdalej można postawić</dt><dd id="d-max">—</dd>
+          <dt id="d-up-h">Centrala słyszy beacon</dt><dd id="d-up">—</dd>
+          <dt id="d-down-h">Beacon słyszy centralę</dt><dd id="d-down">—</dd>
+          <dt>Kiedy</dt><dd id="d-age">—</dd>
         </dl>
         <div class="flight">
           <span id="d-flight">—</span>
-          <button type="button" class="top-btn dark" id="d-flight-on">Pomiar co 10 s (20 min)</button>
-          <button type="button" class="top-btn dark" id="d-flight-off">Wyłącz</button>
+          <button type="button" class="top-btn dark" id="d-flight-on">Włącz tryb lotu (20 min)</button>
+          <button type="button" class="top-btn dark" id="d-flight-off">Węzeł rozstawiony – wyłącz tryb lotu</button>
         </div>
       </div>
     </div>
 
-    <details class="dset" open>
-      <summary>Dane lotu i ustawienia</summary>
-      <div class="dset-grid">
-        <label>Odległość drona od centrali (m)<input id="s-dist" type="number" min="0" step="10" placeholder="z aplikacji drona"></label>
-        <label>Wysokość lotu (m)<input id="s-alt" type="number" min="1" step="1"></label>
-        <label>Wysokość anteny centrali (m)<input id="s-hc" type="number" min="0.5" step="0.5"></label>
-        <label>Wysokość beacona na ziemi (m)<input id="s-hg" type="number" min="0.05" step="0.05"></label>
-        <label>Wymagany zapas (dB)<input id="s-req" type="number" min="0" step="1"></label>
-        <label>Dodatkowe straty na ziemi (dB)<input id="s-clut" type="number" min="0" step="1"></label>
-      </div>
-      <p class="muted small">Odległość wpisuj na bieżąco z aplikacji drona (odległość od punktu startu, jeśli startujecie przy centrali).
-        Bez niej prognoza zakłada typową stratę 22 dB i nie policzy, ile jeszcze można lecieć.
-        Wymagany zapas 10 dB pokrywa zaniki sygnału; mniej to ryzyko, że beacon zamilknie.</p>
-    </details>
+    <p class="muted small">Alarm „Rozstaw węzeł” włącza się, gdy sygnał w powietrzu spadnie do <b><span id="d-thr">-90</span> dBm</b>.
+      Beacon położony na ziemi traci jeszcze ok. 20–30 dB, więc próg zostawia zapas do granicy odbioru (ok. -123 dBm przy SF10).</p>
   </section>
 </div>
 

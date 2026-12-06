@@ -1,4 +1,4 @@
-// Central unit: ESP32 + SX1278 LoRa in the crisis centre.
+// MOST central unit: ESP32 + SX1278 LoRa in the crisis centre.
 //
 // Receives every report from the SOS nodes, acknowledges it at once over LoRa and shows it to the
 // operator on a web panel. The operator connects a laptop to the Wi-Fi "BHL-Centrum" (WPA2) and
@@ -11,8 +11,25 @@
 // Every packet sent or received is written with date and time to /radio.txt (radio log, the panel
 // shows it at /api/radiolog) and printed on the serial port (115200).
 //
-// Wire format: see ../esp32-portal/PROTOCOL.md. Libraries: LoRa (Sandeep Mistry), ArduinoJson 7.
-// Board: "ESP32 Dev Module", default partition scheme. Same LoRa wiring as the node.
+// Beacons out of reach of the centre send through another beacon (relay); the centre unwraps their
+// packets and sends everything for them back the same way.
+//
+// A drone carries a beacon out in flight mode (a heartbeat every 10 s). When its link gets as weak
+// as DEPLOY_RSSI, the panel tells the operator to put the beacon down ("Rozstaw wezel").
+//
+// Wire format and API: see ../esp32-portal/PROTOCOL.md. Libraries: LoRa (Sandeep Mistry),
+// ArduinoJson 7. Board: "ESP32 Dev Module", default partition scheme. Same LoRa wiring as the node.
+//
+// Sections, in order:
+//   configuration, state       limits, timings, radio settings, tables of reports, beacons, replies
+//   helpers                    slots of reports and replies, the beacon table
+//   log (persistence)          /log.txt, replayed at boot
+//   radio log                  /radio.txt and the STATUS line
+//   beacons behind relays      routing of packets to beacons, the send queue
+//   packet handling            what each packet from a beacon does, the deploy alert
+//   radio                      HMAC tag, sending (duty cycle), receiving
+//   web API                    operator panel (http://192.168.5.1/)
+//   DNS, setup, loop
 
 #include <WiFi.h>
 #include <WebServer.h>
@@ -28,6 +45,7 @@
 #error "Missing lora_key.h: run ./gen-lora-key.sh in the repository root and share the file with the team"
 #endif
 #include <sys/time.h>
+#include <algorithm>
 
 // ---------------- configuration ----------------
 const char *AP_SSID = "BHL-Centrum";
@@ -53,6 +71,16 @@ const int MAX_NODES = 16;
 const uint32_t REPLY_RETRY_MS[] = {6000, 15000, 30000, 60000};
 const size_t LOG_COMPACT_BYTES = 150 * 1024;
 const size_t RADIO_LOG_BYTES = 200 * 1024;     // /radio.txt rotates to /radio.old at this size
+
+// Deploy alert ("Rozstaw wezel"), for a beacon in flight mode. The link is measured in the air; once
+// the beacon lies on the ground it loses about 20-30 dB more. -90 dBm in the air leaves it above the
+// SF10 limit (about -123 dBm with the -108 dBm noise measured in the city). The worse direction counts
+// (centre hears beacon, beacon hears centre), median of the last DEPLOY_SAMPLES heartbeats against
+// fading. The alert ends when the link is back above DEPLOY_CLEAR_RSSI (drone came back) or flight
+// mode ends (beacon put down).
+const int DEPLOY_RSSI = -90;           // dBm
+const int DEPLOY_CLEAR_RSSI = -86;     // dBm
+const int DEPLOY_SAMPLES = 3;
 
 const int LIM_LOC = 120, LIM_NAME = 30, LIM_TEXT = 160, LIM_REPLY = 160, LIM_FOLLOW = 160;
 const int MAX_FOLLOWUPS = 120;
@@ -94,10 +122,17 @@ struct Node {
   uint32_t uptimeMin;
   uint32_t flightLeft;       // seconds of flight mode left on the node (H field 8), 0 = normal
   int32_t flightWant;        // flight mode the operator asked for (seconds, 0 = off), -1 = nothing to send
+  int16_t linkHist[DEPLOY_SAMPLES];   // in flight: worse-direction RSSI of the last heartbeats, newest last
+  uint8_t linkHistN;
+  int16_t linkRssi;          // median of linkHist (valid when linkHistN >= 2)
+  bool deploy;               // deploy alert on: put this beacon down now
   bool hasDown;              // the node reported how well it hears the centre (H fields 6-7)
   int16_t downRssi;
   float downSnr;
   uint32_t seq;
+  char via[6];               // relay beacon this one sends through ("" = heard straight), from its heartbeat
+  uint8_t hops;              // relays on the way (0 = straight)
+  int8_t routeBars;          // the beacon's own end-to-end bars, -1 unknown
 };
 
 Report reports[MAX_REPORTS];
@@ -134,7 +169,7 @@ bool replaying = false;
 uint32_t txAllowedAt = 0;
 
 struct TxItem { String pkt; uint32_t notBefore; };
-const int TXQ_LEN = 8;
+const int TXQ_LEN = 8;                    // one-shot packets, see queuePacket()
 TxItem txQueue[TXQ_LEN];
 int txqCount = 0;
 
@@ -222,6 +257,11 @@ String replyLogLine(const Reply &x) {
   return String("R|") + x.key + "|" + (int)x.status + "|" + x.n + "|" + x.at + "|" + x.text;
 }
 
+// Set while handling the inner packet of a Y (relayed): rxRelay = the relay heard, rxSender = the
+// beacon below it that handed the packet over.
+bool rxVia = false;
+const char *rxRelay = "", *rxSender = "";
+
 Node *touchNode(const char *id, int rssi, float snr) {
   Node *slot = NULL, *oldest = NULL;
   for (auto &n : nodes) {
@@ -230,17 +270,28 @@ Node *touchNode(const char *id, int rssi, float snr) {
     if (n.used && (!oldest || n.lastMs < oldest->lastMs)) oldest = &n;
   }
   if (!slot) slot = oldest;
-  if (!slot->used || strcmp(slot->id, id) != 0) { memset(slot, 0, sizeof(*slot)); slot->used = true; copyField(slot->id, id, 5); slot->flightWant = -1; }
+  if (!slot->used || strcmp(slot->id, id) != 0) {
+    memset(slot, 0, sizeof(*slot));
+    slot->used = true;
+    copyField(slot->id, id, 5);
+    slot->flightWant = -1;
+    slot->routeBars = -1;
+  }
   slot->lastMs = millis();
+  if (rxVia) {
+    // Until its heartbeat says otherwise: through the beacon that handed the packet to the relay.
+    if (!slot->via[0]) { copyField(slot->via, strcmp(rxSender, id) == 0 ? rxRelay : rxSender, 5); slot->hops = 1; }
+    slot->seq = seqCounter++;
+    return slot;
+  }
+  slot->via[0] = 0;          // heard straight: no relay (a heartbeat's route field may set it again)
+  slot->hops = 0;
   slot->rssi = rssi;
   slot->snr = snr;
   slot->seq = seqCounter++;
   return slot;
 }
 
-void queuePacket(const String &p, uint32_t delayMs) {
-  if (txqCount < TXQ_LEN) txQueue[txqCount++] = {p, millis() + delayMs};
-}
 
 // ---------------- log (persistence) ----------------
 void appendLog(const String &line) {
@@ -274,9 +325,12 @@ void appendLog(const String &line) {
   }
 }
 
-// ---------------- radio log ----------------
-// One line per packet: "2026-12-05 19:45:51 RX -56 dBm SNR 13.8 K|51376|7B41|1|1".
-// Before the panel set the clock the time is the uptime: "+00:05:12".
+// ---------------- radio log and field statistics ----------------
+// One line per event, also printed on the serial port: "2026-12-05 19:45:51 RX -56 dBm SNR 13.8 K|51376|7B41|1|1".
+// Before the panel set the clock the time is the uptime: "+00:05:12". Besides every RX/TX line,
+// /radio.txt gets the start (reset reason, settings), foreign packets and a STATUS line every minute
+// (memory, queue, radio use, noise floor, every beacon's link), so a test can be read back from the
+// panel ("Log radiowy", GET /api/radiolog).
 void radioLog(const char *dir, const String &pkt, int rssi = 0, float snr = 0) {
   char when[24];
   time_t t = time(NULL);
@@ -287,10 +341,12 @@ void radioLog(const char *dir, const String &pkt, int rssi = 0, float snr = 0) {
     snprintf(when, sizeof(when), "+%02lu:%02lu:%02lu", (unsigned long)(sec / 3600), (unsigned long)(sec / 60 % 60),
              (unsigned long)(sec % 60));
   }
+  char head[40] = "";
+  if (strcmp(dir, "RX") == 0) snprintf(head, sizeof(head), " %d dBm SNR %.1f", rssi, snr);
+  Serial.printf("%s %s%s %s\n", when, dir, head, pkt.c_str());
   File f = LittleFS.open("/radio.txt", "a");
   if (!f) return;
-  if (strcmp(dir, "RX") == 0) f.printf("%s RX %d dBm SNR %.1f %s\n", when, rssi, snr, pkt.c_str());
-  else f.printf("%s %s %s\n", when, dir, pkt.c_str());
+  f.printf("%s %s%s %s\n", when, dir, head, pkt.c_str());
   size_t size = f.size();
   f.close();
   if (size > RADIO_LOG_BYTES) {
@@ -298,6 +354,70 @@ void radioLog(const char *dir, const String &pkt, int rssi = 0, float snr = 0) {
     LittleFS.rename("/radio.txt", "/radio.old");
   }
 }
+
+// Counters for the STATUS line, reset after each one.
+struct LogStats {
+  uint32_t since, tx, txAirMs, rx, foreign, queueFull;
+  int16_t noiseMin, noiseMax;
+  int32_t noiseSum;
+  uint32_t noiseN;
+} stats = {};
+uint32_t noiseSampleAt = 0;
+
+void noteNoise(int dbm) {
+  if (!stats.noiseN || dbm < stats.noiseMin) stats.noiseMin = dbm;
+  if (!stats.noiseN || dbm > stats.noiseMax) stats.noiseMax = dbm;
+  stats.noiseSum += dbm;
+  stats.noiseN++;
+}
+
+const char *resetReasonName(esp_reset_reason_t r) {
+  switch (r) {
+    case ESP_RST_POWERON:   return "wlaczenie zasilania";
+    case ESP_RST_EXT:       return "pin EN / przycisk";
+    case ESP_RST_SW:        return "programowy";
+    case ESP_RST_PANIC:     return "BLAD PROGRAMU (panic)";
+    case ESP_RST_INT_WDT:
+    case ESP_RST_TASK_WDT:
+    case ESP_RST_WDT:       return "WATCHDOG (zawieszenie)";
+    case ESP_RST_BROWNOUT:  return "SPADEK NAPIECIA (brownout) - zasilanie za slabe";
+    case ESP_RST_DEEPSLEEP: return "wybudzenie";
+    default:                return "inny";
+  }
+}
+
+// ---------------- beacons behind relays ----------------
+// A beacon out of the centre's reach sends through another beacon (see ../esp32-portal/PROTOCOL.md):
+// its packets arrive as Y|relay|sender|packet, and everything for it goes back wrapped in
+// Q|relay|... . The route comes from the beacon's heartbeat (Node.via, Node.hops).
+Node *findNodeById(const char *id) {
+  for (auto &n : nodes) if (n.used && !strcmp(n.id, id)) return &n;
+  return NULL;
+}
+
+// A packet for a beacon behind relays is wrapped once per relay, Q|relay|..., the outermost for the
+// relay the centre reaches straight. Depth is capped, so a stale loop cannot grow the packet.
+String routed(const String &p) {
+  int a = p.indexOf('|'), b = a >= 0 ? p.indexOf('|', a + 1) : -1;
+  if (a < 0 || b < 0) return p;
+  String id = p.substring(a + 1, b), out = p;
+  for (int depth = 0; depth < 4; depth++) {
+    Node *n = findNodeById(id.c_str());
+    if (!n || !n->via[0]) break;
+    out = String("Q|") + n->via + "|" + out;
+    id = n->via;
+  }
+  return out;
+}
+
+// One-shot packets (ACK, confirmations, P, T) go through a short queue, each not before its time.
+// queueDirect(): sent as it is. queuePacket(): to the beacon named in field 1, through its relays.
+void queueDirect(const String &p, uint32_t delayMs) {
+  if (txqCount < TXQ_LEN) txQueue[txqCount++] = {p, millis() + delayMs};
+  else { stats.queueFull++; radioLog("TX-KOLEJKA-PELNA", p); }
+}
+
+void queuePacket(const String &p, uint32_t delayMs) { queueDirect(routed(p), delayMs); }
 
 // ---------------- packet handling ----------------
 // M|node|from|id|code|people|injured|lat|lon|acc|loc|name|text
@@ -362,6 +482,39 @@ bool storeFollowup(const char *key, uint8_t n, const char *text, uint32_t at) {
   return true;
 }
 
+// Deploy alert, after each heartbeat. Link of a beacon heard straight: the worse of how the centre
+// hears it (rssi of this packet) and how it hears the centre. Behind a relay the centre does not hear
+// it itself: how it hears its relay.
+void updateDeploy(Node *node, int rssi) {
+  if (!node->flightLeft) {
+    if (node->deploy) radioLog("ROZSTAW", String("beacon ") + node->id + ": tryb lotu wylaczony, alarm zakonczony");
+    node->linkHistN = 0;
+    node->deploy = false;
+    return;
+  }
+  int link;
+  if (rxVia || node->via[0]) {
+    if (!node->hasDown) return;
+    link = node->downRssi;
+  } else link = node->hasDown ? min(rssi, (int)node->downRssi) : rssi;
+  if (node->linkHistN == DEPLOY_SAMPLES) {
+    memmove(node->linkHist, node->linkHist + 1, (DEPLOY_SAMPLES - 1) * sizeof(node->linkHist[0]));
+    node->linkHistN--;
+  }
+  node->linkHist[node->linkHistN++] = link;
+  if (node->linkHistN < 2) return;
+  int16_t sorted[DEPLOY_SAMPLES];
+  memcpy(sorted, node->linkHist, node->linkHistN * sizeof(sorted[0]));
+  std::sort(sorted, sorted + node->linkHistN);
+  node->linkRssi = sorted[node->linkHistN / 2];   // with 2 samples the stronger one: both must be weak
+  bool was = node->deploy;
+  if (!was && node->linkRssi <= DEPLOY_RSSI) node->deploy = true;
+  else if (was && node->linkRssi >= DEPLOY_CLEAR_RSSI) node->deploy = false;
+  if (node->deploy != was)
+    radioLog("ROZSTAW", String("beacon ") + node->id + (node->deploy ? ": ROZSTAW WEZEL, sygnal " : ": sygnal wrocil, ") +
+             node->linkRssi + " dBm (prog " + DEPLOY_RSSI + " dBm)");
+}
+
 void handlePacket(const char *raw, int rssi, float snr) {
   char buf[256];
   strncpy(buf, raw, sizeof(buf) - 1);
@@ -398,19 +551,31 @@ void handlePacket(const char *raw, int rssi, float snr) {
       queuePacket(String("G|") + f[1] + "|" + f[2] + "|" + f[3] + "|" + f[4], 150);   // confirm every copy
     }
   } else if (strcmp(f[0], "H") == 0 && n >= 5) {
-    // H|node|clients|uptimeMin|pending|downRssi|downSnr ; the last two are empty when the node has
-    // not heard the centre lately. The answer P|node|rssi|snr tells the node how well it is heard,
-    // so the node knows the link quality in both directions.
+    // H|node|phones|uptimeMin|pending|downRssi|downSnr|flightLeft|route
+    // downRssi/downSnr are empty when the node has not heard the centre lately. The answer
+    // P|node|rssi|snr|epoch tells the node how well it is heard (link quality both ways) and the time.
     node->clients = atoi(f[2]);
     node->uptimeMin = atoi(f[3]);
     node->pending = atoi(f[4]);
     node->hasDown = n >= 7 && strlen(f[5]) && strlen(f[6]);
     if (node->hasDown) { node->downRssi = atoi(f[5]); node->downSnr = atof(f[6]); }
     node->flightLeft = n >= 8 ? strtoul(f[7], NULL, 10) : 0;
+    // Route: "0//bars" straight, "hops/parent/bars" through beacon parent.
+    if (n >= 9 && f[8][0] >= '0' && f[8][0] <= '9') {
+      node->hops = atoi(f[8]);
+      char *a = strchr(f[8], '/'), *b = a ? strchr(a + 1, '/') : NULL;
+      node->via[0] = 0;
+      if (node->hops && a) { if (b) *b = 0; copyField(node->via, a + 1, 5); }
+      node->routeBars = b ? atoi(b + 1) : -1;
+    } else if (!rxVia) { node->via[0] = 0; node->hops = 0; }
+    updateDeploy(node, rssi);
     char pong[48];
     snprintf(pong, sizeof(pong), "P|%s|%d|%.1f", f[1], rssi, snr);
+    if (epochNow()) snprintf(pong + strlen(pong), sizeof(pong) - strlen(pong), "|%lu", (unsigned long)epochNow());
     // The pong is only link information: skip it when the queue is busy, so ACKs and replies go first.
-    if (txqCount < TXQ_LEN / 2) queuePacket(pong, 150);
+    // Heard straight (also a relayed beacon trying the direct link): answer straight. Relayed: the
+    // relay answers.
+    if (!rxVia && txqCount < TXQ_LEN / 2) queueDirect(pong, 150);
     // Flight mode change asked in the panel: sent after each heartbeat until the node reports it.
     if (node->flightWant >= 0) {
       if ((node->flightWant > 0) == (node->flightLeft > 0)) node->flightWant = -1;
@@ -437,12 +602,10 @@ void handlePacket(const char *raw, int rssi, float snr) {
   }
 }
 
-// ---------------- radio ----------------
-// ---------------- packet authentication ----------------
+// ---------------- radio: packet authentication ----------------
 // Every packet ends with a 4-byte tag: HMAC-SHA256(LORA_KEY, text), truncated. Packets from other
 // LoRa devices (other networks, other teams) and forged packets fail the check and are dropped.
 const int TAG_LEN = 4;
-uint32_t foreignDropped = 0;
 
 psa_key_id_t macKey = 0;
 
@@ -467,16 +630,17 @@ bool readAuthenticPacket(char *buf, int bufSize) {
   uint8_t raw[256];
   int n = 0;
   while (LoRa.available() && n < (int)sizeof(raw)) raw[n++] = LoRa.read();
-  if (n <= TAG_LEN || n - TAG_LEN >= bufSize) { foreignDropped++; return false; }
+  if (n <= TAG_LEN || n - TAG_LEN >= bufSize) return false;
   uint8_t tag[TAG_LEN], diff = 0;
   packetTag(raw, n - TAG_LEN, tag);
   for (int i = 0; i < TAG_LEN; i++) diff |= tag[i] ^ raw[n - TAG_LEN + i];   // constant time
-  if (diff) { foreignDropped++; return false; }
+  if (diff) return false;
   memcpy(buf, raw, n - TAG_LEN);
   buf[n - TAG_LEN] = 0;
   return true;
 }
 
+// ---------------- radio: sending and receiving ----------------
 // Transmission is asynchronous: a radio that never reports "TX done" (bad wiring, supply dip)
 // must not freeze loop(). After TX_TIMEOUT_MS the module is restarted.
 const uint32_t TX_TIMEOUT_MS = 3000;
@@ -493,13 +657,13 @@ bool radioBusy() {
     uint32_t airtime = millis() - txStartMs;
     txBusy = false;
     txAllowedAt = millis() + airtime * (100 - DUTY_CYCLE_PCT) / DUTY_CYCLE_PCT;
-    Serial.printf("TX %ums %s\n", airtime, txText.c_str());
-    radioLog("TX", txText);
+    stats.tx++;
+    stats.txAirMs += airtime;
+    radioLog("TX", String(airtime) + "ms " + txText);
     return false;
   }
   if (millis() - txStartMs > TX_TIMEOUT_MS) {
-    Serial.printf("TX timeout, restarting LoRa: %s\n", txText.c_str());
-    radioLog("TX-BLAD", txText);
+    radioLog("TX-BLAD", String("brak konca nadawania, restart LoRa: ") + txText);
     txBusy = false;
     LoRa.end();
     loraOk = false;
@@ -525,18 +689,43 @@ bool radioSend(const String &p) {
   return true;
 }
 
+// Called from loop(): receive, then send one packet: queued one-shot packets first, then replies due.
 void serviceRadio() {
   if (!loraOk || radioBusy()) return;
 
   int size = LoRa.parsePacket();
+  if (!size && millis() - noiseSampleAt >= 500) {   // noise floor while nothing is received
+    noiseSampleAt = millis();
+    noteNoise(LoRa.rssi());
+  }
   if (size) {
     char buf[256];
-    if (!readAuthenticPacket(buf, sizeof(buf))) return;   // other network or forged: ignore
+    if (!readAuthenticPacket(buf, sizeof(buf))) {   // other network or forged: ignore
+      stats.foreign++;
+      radioLog("RX-OBCY", String(size) + " B, " + LoRa.packetRssi() + " dBm SNR " + String(LoRa.packetSnr(), 1));
+      return;
+    }
+    stats.rx++;
+    if (strchr("UZQ", buf[0]) && buf[1] == '|') {   // between beacons: not for the centre
+      radioLog("RX", buf, LoRa.packetRssi(), LoRa.packetSnr());
+      return;
+    }
     int rssi = LoRa.packetRssi();
     float snr = LoRa.packetSnr();
-    Serial.printf("RX rssi=%d snr=%.1f %s\n", rssi, snr, buf);
     radioLog("RX", buf, rssi, snr);
-    handlePacket(buf, rssi, snr);
+    // Y|relay|sender|inner : beacon relay passes on a packet from the beacons behind it.
+    char *relay = buf + 2, *s1 = buf[0] == 'Y' && buf[1] == '|' ? strchr(relay, '|') : NULL;
+    char *s2 = s1 ? strchr(s1 + 1, '|') : NULL;
+    if (s1 && s2) {
+      *s1 = 0;
+      *s2 = 0;
+      touchNode(relay, rssi, snr);          // the relay itself, heard straight
+      rxVia = true;
+      rxRelay = relay;
+      rxSender = s1 + 1;
+      handlePacket(s2 + 1, rssi, snr);
+      rxVia = false;
+    } else if (buf[0] != 'Y') handlePacket(buf, rssi, snr);
   }
 
   if (millis() < txAllowedAt) return;
@@ -555,7 +744,7 @@ void serviceRadio() {
     if ((int32_t)(millis() - x.nextAt) < 0) continue;
     Report *r = findReport(x.key);
     if (!r) { x.status = RP_DELIVERED; continue; }   // report gone (slot reused): stop resending
-    String pkt = String("R|") + r->node + "|" + r->from + "|" + r->id + "|" + x.n + "|" + x.text;
+    String pkt = routed(String("R|") + r->node + "|" + r->from + "|" + r->id + "|" + x.n + "|" + x.text);
     if (radioSend(pkt)) {
       const int steps = sizeof(REPLY_RETRY_MS) / sizeof(REPLY_RETRY_MS[0]);
       x.nextAt = millis() + REPLY_RETRY_MS[x.tries < steps ? x.tries : steps - 1] + random(0, 3000);
@@ -567,9 +756,10 @@ void serviceRadio() {
 }
 
 // ---------------- replay at boot ----------------
-void replayLog() {
+// Rebuilds reports, states, follow-ups and replies from /log.txt. Returns the number of reports.
+int replayLog() {
   File f = LittleFS.open("/log.txt", "r");
-  if (!f) return;
+  if (!f) return 0;
   replaying = true;
   int count = 0;
   while (f.available()) {
@@ -627,7 +817,7 @@ void replayLog() {
   f.close();
   replaying = false;
   for (auto &r : reports) if (r.used) r.ms = 0;    // times from before the restart come from r.at only
-  Serial.printf("Replayed %d reports from log\n", count);
+  return count;
 }
 
 // ---------------- web API ----------------
@@ -636,9 +826,9 @@ void sendJson(int code, const String &body) {
   server.send(code, "application/json", body);
 }
 
+// GET /api/state?since=seq: everything the panel shows; with since, only what changed after seq.
 void apiState() {
   uint32_t since = server.hasArg("since") ? strtoul(server.arg("since").c_str(), NULL, 10) : 0;
-  if (!since) Serial.printf("Panel opened from %s\n", server.client().remoteIP().toString().c_str());
   JsonDocument doc;
   doc["seq"] = seqCounter;
   doc["nowMs"] = millis();
@@ -646,6 +836,7 @@ void apiState() {
   doc["lora"] = loraOk;
   doc["sf"] = LORA_SF;
   doc["txDbm"] = LORA_TX_DBM;
+  doc["deployRssi"] = DEPLOY_RSSI;
   JsonArray reps = doc["reports"].to<JsonArray>();
   for (auto &r : reports) {
     if (!r.used || r.seq < since) continue;
@@ -682,8 +873,12 @@ void apiState() {
     o["id"] = n.id; o["lastMs"] = n.lastMs; o["rssi"] = n.rssi; o["snr"] = n.snr;
     o["clients"] = n.clients; o["uptimeMin"] = n.uptimeMin; o["pending"] = n.pending;
     o["flightLeft"] = n.flightLeft; o["flightPending"] = n.flightWant >= 0;
+    if (n.flightLeft && n.linkHistN >= 2) o["linkRssi"] = n.linkRssi; else o["linkRssi"] = nullptr;
+    o["deploy"] = n.deploy;
     if (n.hasDown) { o["downRssi"] = n.downRssi; o["downSnr"] = n.downSnr; }
     else { o["downRssi"] = nullptr; o["downSnr"] = nullptr; }
+    if (n.via[0]) { o["via"] = n.via; o["hops"] = n.hops; } else { o["via"] = nullptr; o["hops"] = 0; }
+    o["routeBars"] = n.routeBars;
   }
   String out;
   serializeJson(doc, out);
@@ -698,6 +893,7 @@ bool parseBody(JsonDocument &doc) {
   return true;
 }
 
+// POST /api/reply {key, text}: the operator's reply, numbered per report and resent until delivered.
 void apiReply() {
   JsonDocument doc;
   if (!parseBody(doc)) return;
@@ -729,16 +925,15 @@ void apiReply() {
 void apiFlight() {
   JsonDocument doc;
   if (!parseBody(doc)) return;
-  const char *id = doc["node"] | "";
   int minutes = doc["minutes"] | -1;
-  Node *nd = NULL;
-  for (auto &n : nodes) if (n.used && strcmp(n.id, id) == 0) nd = &n;
+  Node *nd = findNodeById(doc["node"] | "");
   if (!nd || minutes < 0 || minutes > 120) { sendJson(400, "{\"ok\":false,\"error\":\"unknown node or minutes\"}"); return; }
   nd->flightWant = minutes * 60;
   nd->seq = seqCounter++;
   sendJson(200, "{\"ok\":true}");
 }
 
+// POST /api/status {key, state}: new, accepted, progress or closed.
 void apiSetState() {
   JsonDocument doc;
   if (!parseBody(doc)) return;
@@ -753,7 +948,8 @@ void apiSetState() {
   sendJson(200, "{\"ok\":true}");
 }
 
-// The ESP32 has no clock: the operator's browser sets it, so reports get real timestamps.
+// POST /api/time {ms}: the ESP32 has no clock; the operator's browser sets it, so reports get real
+// timestamps (and the beacons get the time in P).
 void apiTime() {
   JsonDocument doc;
   if (!parseBody(doc)) return;
@@ -827,8 +1023,6 @@ void dnsAnswer(AsyncUDPPacket &pkt) {
 
 void notFound() {
   String host = server.hostHeader();
-  Serial.printf("HTTP %s %s%s ua=\"%.40s\"\n", server.client().remoteIP().toString().c_str(), host.c_str(),
-                server.uri().c_str(), server.header("User-Agent").c_str());
   if (host != AP_IP.toString()) {           // OS connectivity check or a typed address: open the panel
     server.sendHeader("Location", String("http://") + AP_IP.toString() + "/", true);
     server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
@@ -840,9 +1034,9 @@ void notFound() {
 
 // ---------------- setup ----------------
 void startLora() {
-  if (!macKey && !initPacketAuth()) { Serial.println("Packet auth init FAILED - radio disabled"); return; }
+  if (!macKey && !initPacketAuth()) { radioLog("BLAD", "podpis pakietow nie dziala, radio wylaczone"); return; }
   LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
-  if (!LoRa.begin(LORA_FREQ)) { Serial.println("LoRa init FAILED - check wiring"); return; }
+  if (!LoRa.begin(LORA_FREQ)) { radioLog("BLAD", "LoRa nie odpowiada - sprawdz polaczenia"); return; }
   LoRa.setSpreadingFactor(LORA_SF);
   LoRa.setSignalBandwidth(LORA_BW);
   LoRa.setCodingRate4(LORA_CR);
@@ -850,7 +1044,6 @@ void startLora() {
   LoRa.setTxPower(LORA_TX_DBM);
   LoRa.enableCrc();
   loraOk = true;
-  Serial.printf("LoRa OK %.1f MHz SF%d %d dBm\n", LORA_FREQ / 1e6, LORA_SF, LORA_TX_DBM);
 }
 
 void setup() {
@@ -858,12 +1051,12 @@ void setup() {
   randomSeed(esp_random());
   setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);   // Polish time in the radio log
   tzset();
-  if (!LittleFS.begin(true)) Serial.println("LittleFS mount failed");
-  replayLog();
+  if (!LittleFS.begin(true)) Serial.println("BLAD: pamiec plikow (LittleFS) nie dziala");
+  int restored = replayLog();
 
   WiFi.mode(WIFI_AP);
   WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
-  WiFi.softAP(AP_SSID, AP_PASS, 1, false, 4);
+  WiFi.softAP(AP_SSID, AP_PASS, 1, false, 4);   // channel 1, up to 4 operator laptops
 
   server.on("/api/state", HTTP_GET, apiState);
   server.on("/api/reply", HTTP_POST, apiReply);
@@ -881,24 +1074,58 @@ void setup() {
   });
   server.serveStatic("/", LittleFS, "/", "no-cache");
   server.onNotFound(notFound);
-  const char *hdrs[] = {"User-Agent"};
-  server.collectHeaders(hdrs, 1);
   server.begin();
   if (dnsUdp.listen(53)) dnsUdp.onPacket(dnsAnswer);
 
   startLora();
-  radioLog("START", String("centrala uruchomiona, radio ") + (loraOk ? "OK" : "NIE DZIALA"));
-  Serial.printf("Central up: Wi-Fi \"%s\", panel at http://%s/\n", AP_SSID, AP_IP.toString().c_str());
+  radioLog("START", String("centrala uruchomiona, radio ") + (loraOk ? "OK" : "NIE DZIALA") + ", program z " + __DATE__ +
+           " " + __TIME__ + ", powod restartu: " + resetReasonName(esp_reset_reason()));
+  char cfg[160];
+  snprintf(cfg, sizeof(cfg), "LoRa %.1f MHz SF%d BW %ld kHz CR 4/%d %d dBm, pamiec %u B, log %u/%u kB, zgloszen z logu %d, "
+           "panel http://%s/", LORA_FREQ / 1e6, LORA_SF, LORA_BW / 1000, LORA_CR, LORA_TX_DBM,
+           (unsigned)esp_get_free_heap_size(), (unsigned)(LittleFS.usedBytes() / 1024),
+           (unsigned)(LittleFS.totalBytes() / 1024), restored, AP_IP.toString().c_str());
+  radioLog("USTAWIENIA", cfg);
+  stats.since = millis();
 }
 
+// STATUS lines in /radio.txt: memory, operators, open reports, queue, radio use, noise, every beacon.
+void logStatus() {
+  int open = 0, sending = 0;
+  for (auto &r : reports) if (r.used && r.state != 3) open++;
+  for (auto &x : replies) if (x.used && (x.status == RP_SENDING || x.status == RP_FAILED)) sending++;
+  uint32_t window = max<uint32_t>(1, millis() - stats.since);
+  char noise[48] = "brak", line[240];
+  if (stats.noiseN) snprintf(noise, sizeof(noise), "min %d sr %ld max %d dBm", stats.noiseMin,
+                             (long)(stats.noiseSum / (int32_t)stats.noiseN), stats.noiseMax);
+  snprintf(line, sizeof(line), "pamiec %u (min %u) B, operatorzy Wi-Fi %d, zgloszenia otwarte %d, odpowiedzi w drodze %d, "
+           "kolejka %d (pelna %lux), tx %lu (%.1f%% czasu), rx %lu, obce %lu, szum %s",
+           (unsigned)esp_get_free_heap_size(), (unsigned)esp_get_minimum_free_heap_size(), WiFi.softAPgetStationNum(),
+           open, sending, txqCount, (unsigned long)stats.queueFull, (unsigned long)stats.tx,
+           stats.txAirMs * 100.0 / window, (unsigned long)stats.rx, (unsigned long)stats.foreign, noise);
+  radioLog("STATUS", line);
+  for (auto &n : nodes) {
+    if (!n.used) continue;
+    snprintf(line, sizeof(line), "beacon %s: ostatnio %lus temu, %s, beacon slyszy %s, "
+             "telefony %d, czeka %d, lot %lus", n.id, (unsigned long)((millis() - n.lastMs) / 1000),
+             n.via[0] ? (String("przez beacon ") + n.via + " (" + n.hops + " przeskok.)").c_str()
+                      : (String("centrala slyszy ") + n.rssi + " dBm/" + String(n.snr, 1) + " dB").c_str(),
+             n.hasDown ? (String(n.downRssi) + " dBm/" + String(n.downSnr, 1) + " dB").c_str() : "brak danych",
+             n.clients, n.pending, (unsigned long)n.flightLeft);
+    radioLog("STATUS", line);
+  }
+  stats = {};
+  stats.since = millis();
+}
+
+// ---------------- loop ----------------
 void loop() {
   server.handleClient();
   serviceRadio();
-  static uint32_t aliveAt = 0;
-  if (millis() - aliveAt > 30000) {         // proves loop() is running
-    aliveAt = millis();
-    Serial.printf("alive lora=%d heap=%u clients=%d foreign_dropped=%lu\n", loraOk, (unsigned)esp_get_free_heap_size(),
-                  WiFi.softAPgetStationNum(), (unsigned long)foreignDropped);
+  static uint32_t statusAt = 0;
+  if (millis() - statusAt >= 60000) {       // every minute
+    statusAt = millis();
+    logStatus();
   }
   delay(2);
 }

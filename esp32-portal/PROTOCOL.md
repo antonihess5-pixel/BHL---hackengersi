@@ -8,6 +8,7 @@
 ```
 
 - **Węzeł** (`esp32-portal/`) wystawia otwartą sieć Wi-Fi z captive portalem. Formularz działa po HTTPS, bo tylko wtedy przeglądarka udostępnia GPS. Firmware pakuje zgłoszenie w pakiet LoRa i ponawia wysyłkę bez limitu prób, dopóki centrala go nie potwierdzi.
+- **Przekazywanie:** beacon poza zasięgiem centrali sam wysyła przez innego beacona, który ją słyszy (patrz „Przekazywanie przez innego beacona”).
 - **Centrala** (`esp32-central/`) to drugi ESP32 z SX1278. Odbiera wszystkie zgłoszenia, od razu je potwierdza i udostępnia panel operatora we własnej sieci Wi-Fi chronionej hasłem. Zapisuje zgłoszenia w `/log.txt`, więc przetrwają restart. Każdy wysłany i odebrany pakiet zapisuje z datą i godziną w logu radiowym `/radio.txt` (patrz „Log radiowy”) i wypisuje na porcie szeregowym.
 
 ## Numer beacona
@@ -26,6 +27,7 @@ Węzeł:
 cd esp32-portal
 arduino-cli compile --fqbn esp32:esp32:esp32 . && arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 .
 ./get-cert.sh                    # certyfikat zaufany, patrz niżej (bez niego: samopodpisany)
+./get-log.py /dev/ttyUSB0        # najpierw log z testu: upload-fs.sh nadpisuje całą pamięć plików
 ./upload-fs.sh /dev/ttyUSB0
 ```
 
@@ -107,10 +109,12 @@ Statusy: `queued` (czeka na nadanie), `sent` (nadane radiem, `tries` prób), `ac
 - `POST /api/status {key, state}` zmienia status zgłoszenia: `new`, `accepted`, `progress` albo `closed`.
 - `POST /api/time {ms}` ustawia zegar centrali z przeglądarki operatora. ESP32 nie ma zegara RTC.
 - `GET /api/radiolog` zwraca log radiowy jako tekst. W panelu otwiera go przycisk „Log radiowy”.
+- `POST /api/flight {node, minutes}` włącza tryb lotu na węźle na tyle minut (0 = wyłącza). Węzeł dostaje polecenie w odpowiedzi na najbliższy sygnał życia.
+- W `GET /api/state` jest `deployRssi` (próg alarmu „Rozstaw węzeł”, dBm), a każdy węzeł ma: `rssi`, `snr` (jak centrala go słyszy), `downRssi`, `downSnr` (jak on słyszy centralę albo pośrednika), `flightLeft` (sekundy trybu lotu), `flightPending`, `linkRssi` (mediana pomiarów w locie albo null), `deploy` (alarm włączony), `via` (numer pośrednika albo null), `hops`, `routeBars` (kreski węzła, -1 nieznane).
 
 ## Log radiowy
 
-Centrala zapisuje każdy pakiet, który nadała albo odebrała ze swojej sieci, w pliku `/radio.txt`. Pakiety obcych sieci (bez poprawnego podpisu) nie trafiają do logu. Jedna linia to jeden pakiet:
+Centrala zapisuje każdy pakiet, który nadała albo odebrała ze swojej sieci, w pliku `/radio.txt`. Pakiety obcych sieci (bez poprawnego podpisu) mają tylko linię `RX-OBCY`, bez treści. Jedna linia to jeden pakiet:
 
 ```
 2026-12-05 19:45:51 RX -56 dBm SNR 13.8 M|51376|7B41|2|MED|1|0|52.22977|21.01178|14|||
@@ -119,14 +123,17 @@ Centrala zapisuje każdy pakiet, który nadała albo odebrała ze swojej sieci, 
 2026-12-05 19:46:31 RX -57 dBm SNR 13.5 K|51376|7B41|2|1
 ```
 
-- `TX-BLAD` oznacza nadawanie przerwane po 3 s, po którym radio zostało zrestartowane. `START` oznacza uruchomienie centrali.
+- `TX-BLAD` oznacza nadawanie przerwane po 3 s, po którym radio zostało zrestartowane. `START` oznacza uruchomienie centrali (z powodem restartu), `USTAWIENIA` jej ustawienia radia.
+- `RX-OBCY`: pakiet bez poprawnego podpisu (inna sieć LoRa w okolicy), tylko długość, RSSI i SNR, bez treści.
+- `STATUS` co minutę: pamięć, kolejka, ile procent czasu nadaje radio, szum na kanale (min/śr/max dBm) i zasięg każdego beacona.
+- `ROZSTAW`: alarm „Rozstaw węzeł” włączony albo wyłączony (patrz „Tryb lotu i rozstawianie węzła”).
 - Czas jest polski. Dopóki nikt nie otworzył panelu po starcie centrali, ESP32 nie zna daty. Wtedy w logu jest czas od uruchomienia, np. `+00:05:12`.
 - Po przekroczeniu 200 KB plik przechodzi do `/radio.old`, a poprzedni `/radio.old` jest usuwany. W pamięci zostaje ok. 400 KB, czyli kilka dni ruchu.
 - `upload-fs.sh` centrali najpierw odczytuje z płytki `/log.txt`, `/radio.txt` i `/radio.old`, a potem wgrywa je razem z nowymi plikami panelu.
 
 ## Pakiety LoRa
 
-Tekst UTF-8, pola rozdzielone `|`, a na końcu 4 bajty podpisu (patrz niżej). Firmware zamienia `|` i znaki nowej linii w treści na spacje. Pakiet razem z podpisem ma najwyżej 255 bajtów. Limity pól: `loc` 120 B, `name` 30 B, `text` 160 B, ale `loc` + `name` + `text` razem najwyżej 190 B (telefon pokazuje to paskiem i nie pozwala pisać dalej). Odpowiedź i wiadomość telefonu: 160 B.
+Tekst UTF-8, pola rozdzielone `|`, a na końcu 4 bajty podpisu (patrz niżej). Firmware zamienia `|` i znaki nowej linii w treści na spacje. Pakiet razem z podpisem ma najwyżej 255 bajtów. Limity pól: `loc` 120 B, `name` 30 B, `text` 160 B, ale `loc` + `name` + `text` razem najwyżej 170 B (telefon pokazuje to paskiem i nie pozwala pisać dalej). Zostaje miejsce na opakowanie `U`/`Y` przy przekazywaniu. Odpowiedź i wiadomość telefonu: 160 B.
 
 | Typ | Kierunek | Format |
 |---|---|---|
@@ -138,9 +145,13 @@ Tekst UTF-8, pola rozdzielone `|`, a na końcu 4 bajty podpisu (patrz niżej). F
 | `W` centrala wie o odczycie | centrala → węzeł | `W\|12313\|A3F1\|4\|1` |
 | `F` wiadomość telefonu nr n | węzeł → centrala | `F\|12313\|A3F1\|4\|1\|woda dalej rośnie` |
 | `G` centrala ma wiadomość n | centrala → węzeł | `G\|12313\|A3F1\|4\|1` |
-| `H` heartbeat | węzeł → centrala | `H\|12313\|2\|42\|0\|-57\|9.5\|1184` (telefony, minuty pracy, zgłoszenia w kolejce, jak węzeł słyszy centralę: RSSI i SNR, puste gdy nie słyszał; sekundy trybu lotu, 0 = zwykły) |
-| `P` jak centrala słyszy węzeł | centrala → węzeł | `P\|12313\|-58\|13.0` (odpowiedź na każdy `H`: RSSI i SNR) |
+| `H` heartbeat | węzeł → centrala | `H\|12313\|2\|42\|0\|-57\|9.5\|1184\|0//4` (telefony, minuty pracy, zgłoszenia w kolejce, jak węzeł słyszy centralę albo pośrednika: RSSI i SNR, puste gdy nie słyszał; sekundy trybu lotu, 0 = zwykły; trasa: `0//kreski` bezpośrednio albo `przeskoki/pośrednik/kreski`) |
+| `P` jak centrala słyszy węzeł | centrala → węzeł | `P\|12313\|-58\|13.0\|1796558400` (odpowiedź na każdy `H` słyszany bezpośrednio: RSSI, SNR i czas uniksowy, gdy centrala ma ustawiony zegar) |
 | `T` tryb lotu | centrala → węzeł | `T\|12313\|flight\|1200` (sekundy, 0 = koniec; wysyłane po każdym `H`, aż węzeł zgłosi zmianę) |
+| `U` do pośrednika | węzeł → węzeł | `U\|51376\|12313\|3\|<pakiet>` (pośrednik, nadawca, ile przeskoków jeszcze wolno) |
+| `Y` przekazane do centrali | węzeł → centrala | `Y\|51376\|12313\|<pakiet>` (pośrednik, który słyszy centralę; nadawca) |
+| `Q` od centrali przez pośrednika | centrala → węzeł | `Q\|51376\|<pakiet>` (jedno opakowanie na każdy przeskok, zewnętrzne dla pośrednika najbliżej centrali) |
+| `Z` od pośrednika w dół | węzeł → węzeł | `Z\|51376\|<pakiet>`, a jako odpowiedź na `H`: `Z\|51376\|P\|12313\|-61\|9.8\|czas\|kreski` |
 
 Pola `M` po kolei: węzeł, telefon, numer zgłoszenia, kod, liczba osób, liczba rannych, szerokość, długość, dokładność w metrach, opis miejsca, kontakt, treść. Bez GPS szerokość, długość i dokładność są puste: `M|12313|A3F1|4|EVA|3|0||||ul. Wioślarska 8, szary blok|Anna|`.
 
@@ -172,7 +183,7 @@ Każda wiadomość dociera albo jest ponawiana bez końca. Żadna strona nie pod
 - **Panel pokazuje** przy każdej odpowiedzi: „Czeka na nadanie radiem”, „W drodze · nadano N×”, „Dotarło do węzła · czeka, aż telefon je pokaże”, „Odczytane na telefonie”.
 - Gdy węzeł dostanie `R` do zgłoszenia, którego nie zna (restart węzła), i tak zapisuje odpowiedź, żeby telefon mógł ją zobaczyć.
 - Ustawienia radia: 434,5 MHz, SF10, BW 125 kHz, CR 4/5, sync word `0xB5`, CRC włączone.
-- Pasmo 433,05–434,79 MHz w UE (ERC 70-03) pozwala na 10 mW e.r.p. i 10% czasu nadawania. Oba urządzenia nadają z mocą 10 dBm (`LORA_TX_DBM`). Po każdej transmisji trwającej t odczekują 9·t, więc nigdy nie przekraczają 10% czasu nadawania.
+- Pasmo 433,05–434,79 MHz w UE (ERC 70-03) pozwala bez licencji na 10 mW e.r.p. i 10% czasu nadawania. Projekt nadaje z mocą 20 dBm (`LORA_TX_DBM`) na licencji krótkofalarskiej operatora zespołu (pasmo 70 cm); bez licencji ustaw 10. Po każdej transmisji trwającej t urządzenie odczekuje 9·t, więc nigdy nie przekracza 10% czasu nadawania.
 
 ## Bezpieczeństwo radia
 
@@ -180,7 +191,7 @@ W okolicy działa wiele innych modułów LoRa. Węzły i centrala rozmawiają ty
 
 - **Częstotliwość 434,5 MHz:** to wciąż pasmo 433,05–434,79 MHz, ale z dala od domyślnych 433,0–433,2 MHz, na których nadaje większość zestawów.
 - **Własny sync word `0xB5`:** zamiast domyślnego `0x12` i LoRaWAN-owego `0x34`. Moduł odrzuca wtedy część obcych pakietów już w radiu, choć nie wszystkie.
-- **Podpis każdego pakietu:** na końcu pakietu są 4 bajty skróconego HMAC-SHA256 liczonego wspólnym kluczem sieci. Pakiet bez poprawnego podpisu jest odrzucany przed jakąkolwiek obróbką. Dzięki temu nikt bez klucza nie wstrzyknie fałszywego zgłoszenia, potwierdzenia ani odpowiedzi. Licznik `foreign_dropped` w logu `alive` pokazuje, ile obcych pakietów odrzucono.
+- **Podpis każdego pakietu:** na końcu pakietu są 4 bajty skróconego HMAC-SHA256 liczonego wspólnym kluczem sieci. Pakiet bez poprawnego podpisu jest odrzucany przed jakąkolwiek obróbką. Dzięki temu nikt bez klucza nie wstrzyknie fałszywego zgłoszenia, potwierdzenia ani odpowiedzi. Linie `STATUS` w logach pokazują, ile obcych pakietów odrzucono.
 
 Klucz:
 - Generuje go `./gen-lora-key.sh`. Zapisuje `lora_key.h` w `esp32-portal/` i `esp32-central/`. Plik nie trafia do gita.
@@ -189,8 +200,32 @@ Klucz:
 
 Treść zgłoszeń, w tym pozycja GPS, nie jest szyfrowana. Podpis chroni przed podszywaniem się, ale nie przed podsłuchem.
 
-## Zasięg i zrzut dronem
+## Zasięg, tryb lotu i rozstawianie węzła
 
 - Węzeł mierzy łącze w obie strony: każdy pakiet od centrali daje pomiar „centrala → węzeł”, a odpowiedź `P` na sygnał życia daje „węzeł → centrala”. Telefon pokazuje 0–4 kreski z gorszego kierunku (zapas SNR ponad próg odbioru: ≥17 dB 4 kreski, ≥11 dB 3, ≥5 dB 2, mniej 1, brak pomiaru przez 150 s: 0).
-- Tryb lotu: po włączeniu węzeł przez 20 minut wysyła sygnał życia co 10 s zamiast co minutę. Panel może go przedłużyć albo wyłączyć (`POST /api/flight {node, minutes}`).
-- Panel „Zrzut dronem” prognozuje zapas sygnału po postawieniu węzła na ziemi: efektywny SNR w powietrzu (RSSI minus szum odbiornika) minus strata po wylądowaniu (model dwóch promieni dla anteny przy ziemi względem anteny na wysokości lotu, plus dodatkowe straty) minus próg odbioru SF. Liczy się gorszy kierunek. Odległość drona od centrali operator przepisuje z aplikacji drona. Werdykt: „Można lecieć dalej”, „Stawiaj teraz” (zapas w granicach 4 dB od wymaganego), „Za daleko – cofnij się”.
+- Tryb lotu: po włączeniu węzeł przez 20 minut wysyła sygnał życia co 10 s zamiast co minutę. Panel może go przedłużyć albo wyłączyć (`POST /api/flight`).
+- Dron zanosi włączony węzeł w teren. Centrala po każdym sygnale życia bierze gorszy kierunek łącza (jak centrala słyszy węzeł i jak węzeł słyszy centralę; za pośrednikiem: jak węzeł słyszy pośrednika) i medianę 3 ostatnich pomiarów. Gdy mediana spadnie do **-90 dBm** (`DEPLOY_RSSI` w `esp32-central.ino`), panel pokazuje czerwony pasek „ROZSTAW WĘZEŁ” z dźwiękiem, a log radiowy linię `ROZSTAW`. Alarm gaśnie, gdy sygnał wróci powyżej -86 dBm (dron zawrócił) albo operator kliknie „Węzeł rozstawiony – wyłącz tryb lotu”.
+- Dlaczego -90 dBm: pomiar jest w powietrzu, a węzeł położony na ziemi traci jeszcze ok. 20–30 dB. Granica odbioru przy SF10 to SNR -15 dB, czyli ok. -123 dBm przy szumie -108 dBm zmierzonym w mieście. -90 dBm w powietrzu daje na ziemi ok. -110…-120 dBm, z zapasem na zaniki.
+- Okno „Rozstawienie węzła” w panelu pokazuje sygnał teraz, wykres ostatnich pomiarów z progiem i przyciski trybu lotu.
+
+## Przekazywanie przez innego beacona
+
+Beacon poza zasięgiem centrali sam znajduje innego beacona, który ją słyszy, i wysyła przez niego. Każdy beacon dalej działa jak zwykle: ma własną sieć Wi-Fi, formularz i limity. Nic nie trzeba ustawiać: wszystkie beacony mają ten sam program i ten sam klucz (`lora_key.h`), różnią się tylko numerem.
+
+- Beacon zaczyna bezpośrednio. Gdy centrala nie odpowiada przez 150 s (`LINK_FRESH_MS`), wybiera najlepszego sąsiada: słychać go z zapasem SNR co najmniej 3 dB, ma trasę do centrali i nie wysyła przez nas. Mniej przeskoków i lepsze kreski sąsiada wygrywają.
+- Najwyżej 3 przeskoki (`MAX_HOPS`). Co 5. sygnał życia idzie prosto do centrali. Gdy ta odpowie z zapasem 8 dB (`ROUTE_GOOD_MARGIN`), beacon wraca do łączności bezpośredniej.
+- Kreski u beacona za pośrednikiem pokazują słabsze z dwóch łączy: do pośrednika i pośrednika do centrali.
+- Pakiety: `U` w górę do pośrednika, `Y` od pośrednika do centrali, `Q` od centrali w dół, `Z` od pośrednika do beaconów pod nim (tabela „Pakiety LoRa”). Na `H` od beacona pod sobą pośrednik odpowiada jak centrala (`Z|…|P|…`); centrala odpowiada `P` tylko na `H` słyszane bezpośrednio. Centrala ignoruje `U`, `Z` i `Q`.
+- Panel centrali pokazuje przy takim beaconie „Łączność: przez beacon X”.
+- Przekazywanie zajmuje czas radia pośrednika: każdy pakiet nadaje on drugi raz. Limit 10% czasu nadawania na beacon zostaje.
+- Test na stole (wszystkie beacony słyszą centralę): w monitorze portu szeregowego beacona wpisz `trasa 12345` (wysyła przez beacon 12345), `trasa centrala` (zawsze prosto) albo `trasa auto` (wybór automatyczny). Ustawienie trwa do restartu.
+
+## Log z testu w terenie (beacon)
+
+Beacon zapisuje przebieg testu w `/log.txt` w pamięci flash (do ok. 2 × 192 kB, starsza część w `/log.old`): start i powód restartu (np. „SPADEK NAPIECIA”), każde nadanie i odbiór LoRa z RSSI/SNR, zmiany kresek i trasy, telefony, otwarcia formularza, zgłoszenia (tylko kod, numer i liczby, bez treści, nazwisk i adresów), potwierdzenia, odpowiedzi, tryb lotu i błędy systemu. Co minutę (w trybie lotu co 30 s) linie `STATUS`: pamięć, kolejki, ile procent czasu nadaje radio, szum na kanale i zasięg w obie strony. Czas liczy się od włączenia (`+h:mm:ss`), a po pierwszym `P` z czasem także prawdziwa godzina.
+
+- Przez USB (płytka się nie restartuje): `./get-log.py /dev/ttyUSB0` zapisuje log w `logs/` (folder nie trafia do gita).
+- Z telefonu połączonego z beaconem: `http://192.168.4.1/log` (koniec logu), `http://192.168.4.1/log?all` (cały).
+- W monitorze portu szeregowego: `log` wypisuje log, `logclear` go kasuje, `status` dopisuje linię STATUS od razu.
+- `upload-fs.sh` beacona nadpisuje całą pamięć plików, razem z logiem: najpierw pobierz log.
+- Wi-Fi beacona ma moc 8,5 dBm (`WIFI_TX_POWER`, maksimum `WIFI_POWER_19_5dBm`): telefon musi być w promieniu ok. 20–30 m.
