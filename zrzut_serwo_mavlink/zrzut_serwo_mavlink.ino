@@ -9,8 +9,8 @@
 
   POLACZENIA
     FC, zlacze UART4 (Rx4, Tx4, 5V, GND):
-      Tx4 -> GPIO18 ESP32-S3 (RX Serial1)
-      Rx4 <- GPIO17 ESP32-S3 (TX Serial1)
+      Tx4 -> GPIO17 ESP32-S3 (RX Serial1, PIN_FC_RX)
+      Rx4 <- GPIO18 ESP32-S3 (TX Serial1, PIN_FC_TX)
       GND -> G ESP32-S3         <- wspolna masa, bez niej nie zadziala
       5V  -> NIE PODLACZAC      (ESP32 jest zasilany z przetwornicy)
     serwo: sygnal (pomaranczowy) -> GPIO4, + (czerwony) -> 5 V z przetwornicy, - (brazowy) -> GND
