@@ -1,3 +1,4 @@
 data/tls/
 duckdns.env
 .certbot/
+lora_key.h

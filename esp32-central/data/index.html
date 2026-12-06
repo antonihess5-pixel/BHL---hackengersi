@@ -23,7 +23,18 @@
   </div>
   <div class="top-right">
     <span class="pill" id="link"><span class="dot"></span><span id="link-text">Łączenie…</span></span>
-    <button type="button" class="sound" id="sound" aria-pressed="false">Włącz alarm dźwiękowy</button>
+    <div class="beacons">
+      <button type="button" class="pill beacons-btn" id="beacons-btn" aria-expanded="false" aria-controls="beacons-menu">
+        <span class="dot"></span><span id="beacons-text">Beacony</span><span class="caret" aria-hidden="true"></span>
+      </button>
+      <div class="beacons-menu" id="beacons-menu" hidden>
+        <div class="beacons-head">Beacony w sieci</div>
+        <ul class="beacon-list" id="beacon-list"></ul>
+        <p class="beacons-empty" id="beacons-empty">Żaden beacon jeszcze się nie zgłosił od startu centrali.</p>
+      </div>
+    </div>
+    <button type="button" class="top-btn" id="drone-btn">Zrzut dronem</button>
+    <a class="top-btn" href="/api/radiolog" target="_blank" rel="noopener">Log radiowy</a>
   </div>
 </header>
 
@@ -36,10 +47,6 @@
     </div>
     <ul class="list" id="list"></ul>
     <p class="empty" id="empty">Brak zgłoszeń.</p>
-
-    <h2 class="side-h">Węzły</h2>
-    <ul class="nodes" id="nodes"></ul>
-    <p class="empty" id="nodes-empty">Żaden węzeł jeszcze się nie zgłosił.</p>
   </aside>
 
   <main class="detail" id="detail">
@@ -54,15 +61,36 @@
 
       <div class="grid">
         <section class="box">
-          <h3>Lokalizacja GPS</h3>
-          <div class="coords" id="d-coords"></div>
+          <h3 id="loc-h">Lokalizacja GPS</h3>
+          <div class="no-gps" id="gps-no" hidden>
+            <strong>Brak GPS.</strong> Telefon nie podał pozycji, zgłaszający wpisał adres ręcznie:
+            <p class="no-gps-addr" id="d-addr"></p>
+          </div>
+          <div id="gps-yes">
+          <table class="coords">
+            <tr>
+              <th>Dziesiętne<small>Google Maps, telefon</small></th>
+              <td><code id="c-dd"></code></td>
+              <td><button type="button" class="btn copy" data-copy="c-dd">Kopiuj</button></td>
+            </tr>
+            <tr>
+              <th>Stopnie, minuty<small>odbiornik GPS, Garmin</small></th>
+              <td><code id="c-dm"></code></td>
+              <td><button type="button" class="btn copy" data-copy="c-dm">Kopiuj</button></td>
+            </tr>
+            <tr>
+              <th>Stopnie, min., sek.<small>mapy papierowe, radio</small></th>
+              <td><code id="c-dms"></code></td>
+              <td><button type="button" class="btn copy" data-copy="c-dms">Kopiuj</button></td>
+            </tr>
+          </table>
           <div class="muted" id="d-acc"></div>
           <div class="actions">
-            <button type="button" class="btn" id="copy">Kopiuj współrzędne</button>
             <a class="btn" id="osm" target="_blank" rel="noopener">OpenStreetMap</a>
             <a class="btn" id="gmaps" target="_blank" rel="noopener">Google Maps</a>
           </div>
           <div class="muted small">Mapy działają, jeśli laptop ma też dostęp do internetu.</div>
+          </div>
         </section>
 
         <section class="box">
@@ -92,11 +120,9 @@
       </section>
 
       <section class="box">
-        <h3>Odpowiedź do zgłaszającego</h3>
-        <div class="last-reply" id="last-reply" hidden>
-          <div class="muted small" id="last-reply-status"></div>
-          <div id="last-reply-text"></div>
-        </div>
+        <h3>Rozmowa ze zgłaszającym</h3>
+        <ul class="thread" id="thread"></ul>
+        <p class="muted small" id="thread-empty">Brak wiadomości. Odpowiedź trafi na telefon osoby, która wysłała zgłoszenie.</p>
         <div class="quick" id="quick"></div>
         <form id="reply-form">
           <textarea id="reply" rows="3" placeholder="Napisz odpowiedź. Trafi na telefon osoby, która wysłała zgłoszenie."></textarea>
@@ -111,6 +137,62 @@
 </div>
 
 <div class="toast" id="toast" hidden></div>
+<div class="drone-back" id="drone" hidden>
+  <section class="drone" role="dialog" aria-modal="true" aria-labelledby="drone-h">
+    <div class="drone-top">
+      <h2 id="drone-h">Zrzut beacona dronem</h2>
+      <select id="drone-node" aria-label="Beacon"></select>
+      <button type="button" class="drone-x" id="drone-close" aria-label="Zamknij">×</button>
+    </div>
+
+    <div class="verdict" id="dv" data-level="none">
+      <div class="verdict-main" id="dv-main">Czekam na pomiar</div>
+      <div class="verdict-sub" id="dv-sub"></div>
+    </div>
+
+    <div class="drone-grid">
+      <div class="dbox">
+        <h3>Prognoza po postawieniu na ziemi</h3>
+        <div class="big" id="d-margin">—</div>
+        <div class="muted small" id="d-margin-sub">zapas sygnału ponad próg odbioru</div>
+        <svg class="spark" id="d-spark" viewBox="0 0 300 70" preserveAspectRatio="none" aria-hidden="true"></svg>
+        <div class="muted small">ostatnie pomiary · linia przerywana = wymagany zapas</div>
+      </div>
+      <div class="dbox">
+        <h3>Teraz, w powietrzu</h3>
+        <dl class="kv">
+          <dt>Centrala słyszy beacon</dt><dd id="d-up">—</dd>
+          <dt>Beacon słyszy centralę</dt><dd id="d-down">—</dd>
+          <dt>Ostatni pomiar</dt><dd id="d-age">—</dd>
+          <dt>Strata po postawieniu</dt><dd id="d-pen">—</dd>
+          <dt>Najdalej można postawić</dt><dd id="d-max">—</dd>
+        </dl>
+        <div class="flight">
+          <span id="d-flight">—</span>
+          <button type="button" class="top-btn dark" id="d-flight-on">Pomiar co 10 s (20 min)</button>
+          <button type="button" class="top-btn dark" id="d-flight-off">Wyłącz</button>
+        </div>
+      </div>
+    </div>
+
+    <details class="dset" open>
+      <summary>Dane lotu i ustawienia</summary>
+      <div class="dset-grid">
+        <label>Odległość drona od centrali (m)<input id="s-dist" type="number" min="0" step="10" placeholder="z aplikacji drona"></label>
+        <label>Wysokość lotu (m)<input id="s-alt" type="number" min="1" step="1"></label>
+        <label>Wysokość anteny centrali (m)<input id="s-hc" type="number" min="0.5" step="0.5"></label>
+        <label>Wysokość beacona na ziemi (m)<input id="s-hg" type="number" min="0.05" step="0.05"></label>
+        <label>Wymagany zapas (dB)<input id="s-req" type="number" min="0" step="1"></label>
+        <label>Dodatkowe straty na ziemi (dB)<input id="s-clut" type="number" min="0" step="1"></label>
+      </div>
+      <p class="muted small">Odległość wpisuj na bieżąco z aplikacji drona (odległość od punktu startu, jeśli startujecie przy centrali).
+        Bez niej prognoza zakłada typową stratę 22 dB i nie policzy, ile jeszcze można lecieć.
+        Wymagany zapas 10 dB pokrywa zaniki sygnału; mniej to ryzyko, że beacon zamilknie.</p>
+    </details>
+  </section>
+</div>
+
 <script src="app.js"></script>
+<script src="drone.js"></script>
 </body>
 </html>

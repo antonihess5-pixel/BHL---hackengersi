@@ -1,12 +1,21 @@
 #!/usr/bin/env bash
 # Build a LittleFS image from data/ (operator panel) and flash it to the central ESP32.
-# Usage: ./upload-fs.sh [port]   (default /dev/ttyUSB0)
-# WARNING: this overwrites the whole filesystem, including /log.txt with all stored reports.
+# Usage: ./upload-fs.sh [port] [--wipe]   (default /dev/ttyUSB0)
+# Stored reports (/log.txt) and the radio log (/radio.txt, /radio.old) are read from the board first
+# and written back with the new panel files. --wipe starts with an empty filesystem instead.
+# Slow or flaky USB cable: BAUD=230400 ./upload-fs.sh ...
 # Uses mklittlefs and esptool shipped with the esp32 Arduino core.
 # Close the Serial Monitor first, it blocks the port.
 set -euo pipefail
 
-PORT="${1:-/dev/ttyUSB0}"
+PORT=/dev/ttyUSB0
+WIPE=0
+for a in "$@"; do
+  case "$a" in
+    --wipe) WIPE=1 ;;
+    *) PORT="$a" ;;
+  esac
+done
 DIR="$(cd "$(dirname "$0")" && pwd)"
 
 PKG="${ARDUINO_PACKAGES:-$HOME/.arduino15/packages}/esp32"
@@ -24,15 +33,30 @@ LINE="$(grep -E '^\s*spiffs\s*,' "$PARTS")"
 OFFSET="$(echo "$LINE" | cut -d, -f4 | tr -d ' ')"
 SIZE="$(echo "$LINE" | cut -d, -f5 | tr -d ' ')"
 
-IMG="$(mktemp --suffix=.bin)"
-trap 'rm -f "$IMG"' EXIT
-
-echo "data/ -> LittleFS image, offset $OFFSET, size $SIZE"
-"$MKLFS" -c "$DIR/data" -b 4096 -p 256 -s "$((SIZE))" "$IMG"
+TMP="$(mktemp -d)"
+trap 'rm -rf "$TMP"' EXIT
+IMG="$TMP/fs.bin"
 
 case "$ESPTOOL" in
   *.py) RUN=(python3 "$ESPTOOL") ;;
   *)    RUN=("$ESPTOOL") ;;
 esac
-"${RUN[@]}" --chip esp32 --port "$PORT" --baud 921600 write_flash "$OFFSET" "$IMG"
+
+cp -r "$DIR/data" "$TMP/img"
+if [ "$WIPE" = 0 ]; then
+  echo "Reading stored reports and radio log from the board..."
+  "${RUN[@]}" --chip esp32 --port "$PORT" --baud "${BAUD:-921600}" read_flash "$OFFSET" "$SIZE" "$TMP/old.bin" >/dev/null
+  mkdir "$TMP/old"
+  if "$MKLFS" -u "$TMP/old" -b 4096 -p 256 -s "$((SIZE))" "$TMP/old.bin" >/dev/null 2>&1; then
+    for f in log.txt radio.txt radio.old; do
+      [ -f "$TMP/old/$f" ] && cp "$TMP/old/$f" "$TMP/img/$f" && echo "  kept /$f ($(wc -c < "$TMP/old/$f") bytes)"
+    done
+  else
+    echo "  no readable filesystem on the board, starting empty"
+  fi
+fi
+
+echo "data/ -> LittleFS image, offset $OFFSET, size $SIZE"
+"$MKLFS" -c "$TMP/img" -b 4096 -p 256 -s "$((SIZE))" "$IMG"
+"${RUN[@]}" --chip esp32 --port "$PORT" --baud "${BAUD:-921600}" write_flash "$OFFSET" "$IMG"
 echo "Done. Reset the board."

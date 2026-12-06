@@ -3,8 +3,9 @@
 // Phones join the open Wi-Fi "SIEĆ AWARYJNA - <beacon>". The OS captive-portal popup shows portal.html (plain HTTP),
 // which sends the user to https://<host>/ . HTTPS is required: browsers only give GPS
 // (navigator.geolocation) to secure pages. The form there posts to /api/send, the node sends the
-// report over LoRa to the central unit and retries until the centre acknowledges it.
-// Replies from the centre are stored and shown to the phone through /api/status.
+// report over LoRa to the central unit and retries, without giving up, until the centre acknowledges it.
+// A phone may send several reports; each is retried on its own. Replies from the centre are numbered, stored and
+// shown to the phone through /api/status; when the phone has shown one, the node tells the centre (V).
 //
 // Files on LittleFS (flash with ./upload-fs.sh):
 //   /index.html /style.css /app.js  -> HTTPS form
@@ -22,6 +23,12 @@
 #include <SPI.h>
 #include <LoRa.h>
 #include <ArduinoJson.h>
+#include <psa/crypto.h>
+#if __has_include("lora_key.h")
+#include "lora_key.h"          // shared network key, not in git: run ../gen-lora-key.sh
+#else
+#error "Missing lora_key.h: run ./gen-lora-key.sh in the repository root and share the file with the team"
+#endif
 #include <esp_http_server.h>
 #include <esp_https_server.h>
 #include <lwip/sockets.h>
@@ -36,27 +43,39 @@ const IPAddress AP_MASK(255, 255, 255, 0);
 
 // LoRa wiring (VSPI) and radio settings. Must match the central unit.
 const int LORA_SS = 5, LORA_RST = 14, LORA_DIO0 = 26;
-const long LORA_FREQ = 433E6;
-const int LORA_SF = 9;
+const long LORA_FREQ = 434.5E6;      // away from the crowded 433.0-433.2 MHz defaults, inside 433.05-434.79
+const int LORA_SF = 10;
+const uint32_t CPU_MHZ = 80;                         // 240 = default, faster but ~25 mA more
+const wifi_power_t WIFI_TX_POWER = WIFI_POWER_19_5dBm; // full power: phones must reach the node from far; 8.5 dBm saves ~10 mA
 const long LORA_BW = 125E3;
 const int LORA_CR = 5;                 // 4/5
-const int LORA_SYNC = 0x42;
-// EU 433.05-434.79 MHz (ERC Rec 70-03): max 10 mW e.r.p. and 10% duty cycle.
-// 10 dBm conducted ~= 10 mW with a simple ~2 dBi antenna. Do not raise.
-const int LORA_TX_DBM = 10;
+const int LORA_SYNC = 0xB5;          // private sync word: first filter, the HMAC tag below is the real one
+// 20 dBm (100 mW, the SX1278 maximum) is used under an amateur radio licence (70 cm band) held by
+// the team's operator. Without a licence the 433.05-434.79 MHz ISM band allows only 10 mW e.r.p.
+// (ERC Rec 70-03): set 10 here. The 10% duty cycle is kept either way.
+const int LORA_TX_DBM = 20;
 const int DUTY_CYCLE_PCT = 10;
 
 const int MAX_REPORTS = 24;
-const int MAX_TRIES = 4;                               // first send + 3 retries
-const uint32_t RETRY_MS[MAX_TRIES] = {6000, 15000, 40000, 40000};
+// Delivery is never given up: a report (and a "seen" receipt) is resent until the centre confirms it.
+// Gaps after each try: 6 s, 15 s, 30 s, then every 60 s, plus up to 3 s of jitter.
+const uint32_t RETRY_MS[] = {6000, 15000, 30000, 60000};
 const uint32_t HEARTBEAT_MS = 60000;
+// Flight mode: while a drone carries the node, the centre needs a link measurement every few
+// seconds to tell the operator where to put it down. The node starts in flight mode (it is switched
+// on before take-off); the panel can extend or end it with a T packet.
+const uint32_t FLIGHT_HEARTBEAT_MS = 10000;
+const uint32_t FLIGHT_AFTER_BOOT_MS = 20UL * 60 * 1000;
 
-// Field limits in bytes (UTF-8). The whole M packet stays under 255 bytes.
-const int LIM_LOC = 60, LIM_NAME = 30, LIM_TEXT = 100, LIM_REPLY = 160;
+// Field limits in bytes (UTF-8). loc + name + text share LIM_TOTAL, so the whole M packet with its
+// signature stays under 255 bytes (the fixed fields take at most 58).
+const int LIM_LOC = 120, LIM_NAME = 30, LIM_TEXT = 160, LIM_TOTAL = 190, LIM_REPLY = 160, LIM_FOLLOW = 160;
+const int MAX_FOLLOWUPS = 16;
+const int MAX_REPLIES = 48;
 
 // ---------------- state ----------------
-enum Status : uint8_t { ST_QUEUED, ST_SENT, ST_ACK, ST_FAILED };
-const char *STATUS_NAME[] = {"queued", "sent", "ack", "failed"};
+enum Status : uint8_t { ST_QUEUED, ST_SENT, ST_ACK };
+const char *STATUS_NAME[] = {"queued", "sent", "ack"};
 
 struct Report {
   bool used;
@@ -64,21 +83,52 @@ struct Report {
   uint16_t id;
   char code[5];
   uint8_t people, injured;
+  bool hasGps;                  // false: the phone had no position, loc holds the address typed by the user
   double lat, lon;
   uint16_t acc;
   char loc[LIM_LOC + 1];
   char name[LIM_NAME + 1];
   char text[LIM_TEXT + 1];
   Status status;
-  uint8_t tries;
+  uint16_t tries;               // radio transmissions of M so far
   uint32_t nextTxAt;
   uint32_t createdAt;
   bool hasReply;
-  uint16_t replySeq;
-  char reply[LIM_REPLY + 1];
+  uint16_t replyN;              // highest reply number from the centre (1, 2, ...), R/K/V/W carry it
+  uint16_t seenN;               // the phone has shown replies 1..seenN to the user
+  bool seenAcked;               // centre confirmed the "seen" receipt (W)
+  uint16_t seenTries;
+  uint32_t seenNextAt;
 };
 
 Report reports[MAX_REPORTS];
+
+// Follow-up messages from the phone to the centre about a sent report (F packets). The phone numbers
+// them per report (n = 1, 2, ...); the node retries each until the centre answers G.
+struct Followup {
+  bool used;
+  char from[5];
+  uint16_t id;
+  uint8_t n;
+  char text[LIM_FOLLOW + 1];
+  bool acked;
+  uint16_t tries;
+  uint32_t nextTxAt;
+  uint32_t createdAt;
+};
+Followup followups[MAX_FOLLOWUPS];
+
+// Replies from the centre. The centre may send several in a row, so every one is kept until the
+// phone has shown it; the phone gets them all from /api/status.
+struct Reply {
+  bool used;
+  char from[5];
+  uint16_t id;
+  uint16_t n;
+  char text[LIM_REPLY + 1];
+  uint32_t storedAt;
+};
+Reply replies[MAX_REPLIES];
 SemaphoreHandle_t lock;       // guards reports[] between the HTTPS task and loop()
 
 char nodeId[6];               // beacon number, 5 digits, e.g. 12313. Also the node id in LoRa packets.
@@ -86,6 +136,29 @@ String apSsid;
 bool loraOk = false;
 uint32_t txAllowedAt = 0;     // duty-cycle gate
 uint32_t nextHeartbeatAt = 0;
+uint32_t flightUntil = 0;                 // millis() when flight mode ends; 0 = off
+
+// Link quality to the centre, both directions. "down": how well this node hears the centre (any
+// packet from it). "up": how well the centre hears this node, from the P answer to each heartbeat.
+// LoRa can be lopsided (noise at one end), so the phone shows the worse of the two.
+struct LinkSide { bool has; int16_t rssi; float snr; uint32_t at; };
+LinkSide linkDown = {}, linkUp = {};
+const uint32_t LINK_FRESH_MS = 150000;    // about two heartbeats missed: no link
+const float SNR_FLOOR = -15.0;            // lowest SNR SF10 can still decode (SF9: -12.5)
+
+bool linkFresh(const LinkSide &l) { return l.has && millis() - l.at < LINK_FRESH_MS; }
+
+// 0 = no link, 1..4 bars from the SNR margin above the decoding floor of the worse direction,
+// -1 = not known yet (just started, no heartbeat answered).
+int linkBars() {
+  bool d = linkFresh(linkDown), u = linkFresh(linkUp);
+  if (!d && !u) return millis() < LINK_FRESH_MS ? -1 : 0;
+  float snr = d && u ? min(linkDown.snr, linkUp.snr) : d ? linkDown.snr : linkUp.snr;
+  float margin = snr - SNR_FLOOR;
+  return margin >= 17 ? 4 : margin >= 11 ? 3 : margin >= 5 ? 2 : 1;
+}
+
+bool inFlight() { return flightUntil && (int32_t)(millis() - flightUntil) < 0; }
 
 // One-shot packets (ACKs to the centre, heartbeats).
 const int TXQ_LEN = 6;
@@ -126,28 +199,107 @@ Report *findReport(const char *from, uint16_t id) {
   return NULL;
 }
 
+// Free slot, else the oldest delivered report. NULL when every slot holds an undelivered report:
+// those are never dropped.
 Report *allocReport() {
   for (auto &r : reports) if (!r.used) return &r;
-  // Full: drop the oldest finished report, else the oldest one.
   Report *oldest = NULL;
   for (auto &r : reports)
-    if ((r.status == ST_ACK || r.status == ST_FAILED) && (!oldest || r.createdAt < oldest->createdAt)) oldest = &r;
-  if (!oldest) for (auto &r : reports) if (!oldest || r.createdAt < oldest->createdAt) oldest = &r;
+    if (r.status == ST_ACK && (!oldest || r.createdAt < oldest->createdAt)) oldest = &r;
   return oldest;
+}
+
+uint32_t retryDelay(uint16_t tries) {
+  const int n = sizeof(RETRY_MS) / sizeof(RETRY_MS[0]);
+  return RETRY_MS[tries < n ? tries : n - 1] + random(0, 3000);   // jitter: nodes do not collide forever
 }
 
 void queuePacket(const String &p) {
   if (txqCount < TXQ_LEN) txQueue[txqCount++] = p;
 }
 
+// Without GPS the lat, lon and acc fields are empty: M|node|from|id|code|people|injured||||loc|name|text
 String buildReportPacket(const Report &r) {
-  char buf[256];
-  snprintf(buf, sizeof(buf), "M|%s|%s|%u|%s|%u|%u|%.5f|%.5f|%u|%s|%s|%s",
-           nodeId, r.from, r.id, r.code, r.people, r.injured, r.lat, r.lon, r.acc, r.loc, r.name, r.text);
+  char buf[256], pos[40] = "||";
+  if (r.hasGps) snprintf(pos, sizeof(pos), "%.5f|%.5f|%u", r.lat, r.lon, r.acc);
+  snprintf(buf, sizeof(buf), "M|%s|%s|%u|%s|%u|%u|%s|%s|%s|%s",
+           nodeId, r.from, r.id, r.code, r.people, r.injured, pos, r.loc, r.name, r.text);
   return String(buf);
 }
 
+Reply *findReply(const char *from, uint16_t id, uint16_t n) {
+  for (auto &x : replies) if (x.used && x.id == id && x.n == n && strcmp(x.from, from) == 0) return &x;
+  return NULL;
+}
+
+// Free slot, else the oldest reply the phone has already shown (or whose report is gone).
+// NULL when every stored reply is still unread: the centre then keeps resending until there is room.
+Reply *allocReply() {
+  for (auto &x : replies) if (!x.used) return &x;
+  Reply *best = NULL;
+  for (auto &x : replies) {
+    Report *r = findReport(x.from, x.id);
+    if (r && x.n > r->seenN) continue;
+    if (!best || x.storedAt < best->storedAt) best = &x;
+  }
+  return best;
+}
+
+Followup *findFollowup(const char *from, uint16_t id, uint8_t n) {
+  for (auto &f : followups)
+    if (f.used && f.id == id && f.n == n && strcmp(f.from, from) == 0) return &f;
+  return NULL;
+}
+
+// Free slot, else the oldest delivered one. NULL when all are undelivered.
+Followup *allocFollowup() {
+  for (auto &f : followups) if (!f.used) return &f;
+  Followup *oldest = NULL;
+  for (auto &f : followups)
+    if (f.acked && (!oldest || f.createdAt < oldest->createdAt)) oldest = &f;
+  return oldest;
+}
+
 // ---------------- LoRa ----------------
+// ---------------- packet authentication ----------------
+// Every packet ends with a 4-byte tag: HMAC-SHA256(LORA_KEY, text), truncated. Packets from other
+// LoRa devices (other networks, other teams) and forged packets fail the check and are dropped.
+const int TAG_LEN = 4;
+uint32_t foreignDropped = 0;
+
+psa_key_id_t macKey = 0;
+
+bool initPacketAuth() {
+  if (psa_crypto_init() != PSA_SUCCESS) return false;
+  psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
+  psa_set_key_algorithm(&attr, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+  psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
+  return psa_import_key(&attr, LORA_KEY, sizeof(LORA_KEY), &macKey) == PSA_SUCCESS;
+}
+
+void packetTag(const uint8_t *msg, size_t len, uint8_t *tag) {
+  uint8_t full[32] = {0};
+  size_t outLen = 0;
+  psa_mac_compute(macKey, PSA_ALG_HMAC(PSA_ALG_SHA_256), msg, len, full, sizeof(full), &outLen);
+  memcpy(tag, full, TAG_LEN);
+}
+
+// Read the received packet into buf (text, NUL-terminated). False if it is not from our network.
+bool readAuthenticPacket(char *buf, int bufSize) {
+  uint8_t raw[256];
+  int n = 0;
+  while (LoRa.available() && n < (int)sizeof(raw)) raw[n++] = LoRa.read();
+  if (n <= TAG_LEN || n - TAG_LEN >= bufSize) { foreignDropped++; return false; }
+  uint8_t tag[TAG_LEN], diff = 0;
+  packetTag(raw, n - TAG_LEN, tag);
+  for (int i = 0; i < TAG_LEN; i++) diff |= tag[i] ^ raw[n - TAG_LEN + i];   // constant time
+  if (diff) { foreignDropped++; return false; }
+  memcpy(buf, raw, n - TAG_LEN);
+  buf[n - TAG_LEN] = 0;
+  return true;
+}
+
 // Transmission is asynchronous: a radio that never reports "TX done" (bad wiring, supply dip)
 // must not freeze loop(). After TX_TIMEOUT_MS the module is restarted.
 const uint32_t TX_TIMEOUT_MS = 3000;
@@ -182,7 +334,11 @@ bool radioBusy() {
 bool radioSend(const String &p) {
   if (!loraOk || txBusy || millis() < txAllowedAt) return false;
   if (!LoRa.beginPacket()) return false;
+  if (p.length() > 255 - TAG_LEN) return false;   // never send a packet the radio would cut
+  uint8_t tag[TAG_LEN];
+  packetTag((const uint8_t *)p.c_str(), p.length(), tag);
   LoRa.print(p);
+  LoRa.write(tag, TAG_LEN);
   LoRa.endPacket(true);                     // async: completion is checked in radioBusy()
   txBusy = true;
   txStartMs = millis();
@@ -201,7 +357,7 @@ int splitFields(char *s, char **parts, int maxParts) {
 
 void handlePacket(char *pkt) {
   char *f[6];
-  int n = splitFields(pkt, f, 5);         // last field (reply text) may contain anything
+  int n = splitFields(pkt, f, 6);         // last field (reply text) may contain anything
   if (n < 4 || strcmp(f[1], nodeId) != 0) return;   // not for this node
   uint16_t id = atoi(f[3]);
 
@@ -210,19 +366,57 @@ void handlePacket(char *pkt) {
     Report *r = findReport(f[2], id);
     if (r) r->status = ST_ACK;
     xSemaphoreGive(lock);
-  } else if (strcmp(f[0], "R") == 0 && n == 5) {   // R|node|from|ref|text : reply
+  } else if (strcmp(f[0], "R") == 0 && n == 6) {   // R|node|from|ref|n|text : reply number n
+    uint16_t num = atoi(f[4]);
+    if (!num) return;
     xSemaphoreTake(lock, portMAX_DELAY);
     Report *r = findReport(f[2], id);
+    if (!r && (r = allocReport())) {       // node restarted since the report: keep the reply anyway
+      memset(r, 0, sizeof(*r));
+      r->used = true;
+      copyField(r->from, f[2], 4);
+      r->id = id;
+      strcpy(r->code, "OTH");
+      r->createdAt = millis();
+    }
+    bool stored = false;
     if (r) {
-      if (strcmp(r->reply, f[4]) != 0 || !r->hasReply) {
-        copyField(r->reply, f[4], LIM_REPLY);
+      Reply *x = findReply(r->from, id, num);
+      if (!x && (x = allocReply())) {
+        memset(x, 0, sizeof(*x));
+        x->used = true;
+        copyField(x->from, r->from, 4);
+        x->id = id;
+        x->n = num;
+        copyField(x->text, f[5], LIM_REPLY);
+        x->storedAt = millis();
+      }
+      if (x) {
+        stored = true;
         r->hasReply = true;
-        r->replySeq++;
+        if (num > r->replyN) r->replyN = num;
       }
       r->status = ST_ACK;                  // a reply implies the report arrived
     }
     xSemaphoreGive(lock);
-    queuePacket(String("K|") + nodeId + "|" + f[2] + "|" + f[3]);   // always confirm, ACK may have been lost
+    // Confirm only what was stored; without a free slot the centre keeps retrying.
+    if (stored) queuePacket(String("K|") + nodeId + "|" + f[2] + "|" + f[3] + "|" + f[4]);
+  } else if (strcmp(f[0], "G") == 0 && n >= 5) {  // G|node|from|ref|n : centre got follow-up n
+    xSemaphoreTake(lock, portMAX_DELAY);
+    Followup *fu = findFollowup(f[2], id, atoi(f[4]));
+    if (fu) fu->acked = true;
+    xSemaphoreGive(lock);
+  } else if (strcmp(f[0], "T") == 0 && n >= 4) {  // T|node|flight|seconds : flight mode on (0 = off)
+    uint32_t sec = strtoul(f[3], NULL, 10);
+    flightUntil = sec ? millis() + min<uint32_t>(sec, 7200) * 1000 : 0;
+    nextHeartbeatAt = millis() + 1000;     // answer soon, so the panel sees the change
+  } else if (strcmp(f[0], "P") == 0 && n >= 4) {  // P|node|rssi|snr : how well the centre hears us
+    linkUp = {true, (int16_t)atoi(f[2]), (float)atof(f[3]), millis()};
+  } else if (strcmp(f[0], "W") == 0 && n >= 5) {  // W|node|from|ref|n : centre got "seen"
+    xSemaphoreTake(lock, portMAX_DELAY);
+    Report *r = findReport(f[2], id);
+    if (r && r->seenN == atoi(f[4])) r->seenAcked = true;
+    xSemaphoreGive(lock);
   }
 }
 
@@ -230,10 +424,11 @@ void pollRadio() {
   int size = LoRa.parsePacket();
   if (!size) return;
   char buf[256];
-  int n = 0;
-  while (LoRa.available() && n < 255) buf[n++] = (char)LoRa.read();
-  buf[n] = 0;
+  if (!readAuthenticPacket(buf, sizeof(buf))) return;   // other network or forged: ignore
   Serial.printf("RX rssi=%d snr=%.1f %s\n", LoRa.packetRssi(), LoRa.packetSnr(), buf);
+  // Every packet for this node comes from the centre: it measures the centre -> node direction.
+  if (strchr("ARGWPT", buf[0]) && buf[1] == '|' && strncmp(buf + 2, nodeId, strlen(nodeId)) == 0)
+    linkDown = {true, (int16_t)LoRa.packetRssi(), LoRa.packetSnr(), millis()};
   handlePacket(buf);
 }
 
@@ -254,26 +449,50 @@ void serviceRadio() {
   String pkt;
   xSemaphoreTake(lock, portMAX_DELAY);
   for (auto &r : reports) {
-    if (!r.used || r.status == ST_ACK || r.status == ST_FAILED) continue;
-    if ((int32_t)(millis() - r.nextTxAt) < 0) continue;
-    if (r.tries >= MAX_TRIES) { r.status = ST_FAILED; continue; }
-    pkt = buildReportPacket(r);
-    r.nextTxAt = millis() + RETRY_MS[r.tries] + random(0, 3000);   // jitter: nodes do not collide forever
-    r.tries++;
-    r.status = ST_SENT;
-    break;
+    if (!r.used) continue;
+    if (r.status != ST_ACK && (int32_t)(millis() - r.nextTxAt) >= 0) {
+      pkt = buildReportPacket(r);
+      r.nextTxAt = millis() + retryDelay(r.tries);
+      r.tries++;
+      r.status = ST_SENT;
+      break;
+    }
+    // V|node|from|ref|n : the phone showed reply n to the user. Resent until the centre answers W.
+    if (r.seenN && !r.seenAcked && (int32_t)(millis() - r.seenNextAt) >= 0) {
+      pkt = String("V|") + nodeId + "|" + r.from + "|" + r.id + "|" + r.seenN;
+      r.seenNextAt = millis() + retryDelay(r.seenTries);
+      r.seenTries++;
+      break;
+    }
+  }
+  // F|node|from|ref|n|text : follow-up from the phone, only once the centre has the report.
+  if (!pkt.length()) {
+    for (auto &f : followups) {
+      if (!f.used || f.acked || (int32_t)(millis() - f.nextTxAt) < 0) continue;
+      Report *r = findReport(f.from, f.id);
+      if (r && r->status != ST_ACK) continue;
+      pkt = String("F|") + nodeId + "|" + f.from + "|" + f.id + "|" + f.n + "|" + f.text;
+      f.nextTxAt = millis() + retryDelay(f.tries);
+      f.tries++;
+      break;
+    }
   }
   xSemaphoreGive(lock);
   if (pkt.length()) { radioSend(pkt); return; }
 
   if ((int32_t)(millis() - nextHeartbeatAt) >= 0) {
-    nextHeartbeatAt = millis() + HEARTBEAT_MS + random(0, 10000);
+    bool flight = inFlight();
+    nextHeartbeatAt = millis() + (flight ? FLIGHT_HEARTBEAT_MS + random(0, 1500) : HEARTBEAT_MS + random(0, 10000));
     int pending = 0;
     xSemaphoreTake(lock, portMAX_DELAY);
-    for (auto &r : reports) if (r.used && (r.status == ST_QUEUED || r.status == ST_SENT)) pending++;
+    for (auto &r : reports) if (r.used && r.status != ST_ACK) pending++;
+    for (auto &f : followups) if (f.used && !f.acked) pending++;
     xSemaphoreGive(lock);
-    char hb[64];
-    snprintf(hb, sizeof(hb), "H|%s|%d|%lu|%d", nodeId, WiFi.softAPgetStationNum(), millis() / 60000, pending);
+    char hb[80], down[24] = "|";
+    if (linkFresh(linkDown)) snprintf(down, sizeof(down), "%d|%.1f", linkDown.rssi, linkDown.snr);
+    // Last field: seconds of flight mode left (0 = normal mode, one heartbeat a minute).
+    snprintf(hb, sizeof(hb), "H|%s|%d|%lu|%d|%s|%lu", nodeId, WiFi.softAPgetStationNum(), millis() / 60000, pending, down,
+             flight ? (unsigned long)((flightUntil - millis()) / 1000) : 0UL);
     radioSend(hb);
   }
 }
@@ -337,6 +556,20 @@ String uriPath(httpd_req_t *req) {
 }
 
 // ---------------- HTTP :80 (captive portal) ----------------
+String formHost = "192.168.4.1";   // set from host.txt; resolves to the node too
+String readFile(const char *path);
+
+// portal.html with %HOST% replaced by the form's address (e.g. siec-awaryjna.duckdns.org), which the
+// page tells the user to type in a browser if the form does not open by itself.
+esp_err_t sendPortal(httpd_req_t *req) {
+  String html = readFile("/portal.html");
+  if (!html.length()) return httpd_resp_send_404(req);
+  html.replace("%HOST%", formHost);
+  httpd_resp_set_type(req, "text/html; charset=utf-8");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+  return httpd_resp_send(req, html.c_str(), html.length());
+}
+
 bool isReleased(uint32_t ip) {
   for (auto &r : released) if (r.ip == ip && (int32_t)(r.until - millis()) > 0) return true;
   return false;
@@ -388,11 +621,11 @@ esp_err_t httpGet(httpd_req_t *req) {
     release(ip);
     return redirect(req, formUrl.c_str());
   }
-  if (path == "/portal.html") return sendFile(req, path);
+  if (path == "/portal.html") return sendPortal(req);
   if (isProbe(path)) {
     if (isReleased(ip)) return probeSuccess(req, path);
     // Apple: a plain 200 page that is not "Success" opens the login sheet. Others: redirect.
-    if (path == "/hotspot-detect.html" || path == "/library/test/success.html") return sendFile(req, "/portal.html");
+    if (path == "/hotspot-detect.html" || path == "/library/test/success.html") return sendPortal(req);
     return redirect(req, "http://192.168.4.1/portal.html");
   }
   // Anything else typed in a browser: go to the secure form.
@@ -426,9 +659,12 @@ esp_err_t apiSend(httpd_req_t *req) {
 
   const char *from = doc["from"] | "";
   const char *code = doc["code"] | "OTH";
-  if (strlen(from) != 4 || !doc["id"].is<int>() || !doc["lat"].is<double>() || !doc["lon"].is<double>())
-    return sendJson(req, "{\"ok\":false,\"error\":\"missing fields or GPS\"}", "400 Bad Request");
-  double lat = doc["lat"], lon = doc["lon"];
+  const char *locIn = doc["loc"] | "";
+  // A position is required: GPS, or else an address typed by the user (loc).
+  bool hasGps = doc["lat"].is<double>() && doc["lon"].is<double>();
+  if (strlen(from) != 4 || !doc["id"].is<int>() || (!hasGps && !strlen(locIn)))
+    return sendJson(req, "{\"ok\":false,\"error\":\"missing fields or position\"}", "400 Bad Request");
+  double lat = hasGps ? (double)doc["lat"] : 0, lon = hasGps ? (double)doc["lon"] : 0;
   if (lat < -90 || lat > 90 || lon < -180 || lon > 180)
     return sendJson(req, "{\"ok\":false,\"error\":\"bad GPS\"}", "400 Bad Request");
 
@@ -437,6 +673,10 @@ esp_err_t apiSend(httpd_req_t *req) {
   Report *r = findReport(from, id);
   if (!r) {                                     // a retry from the phone keeps the existing report
     r = allocReport();
+    if (!r) {
+      xSemaphoreGive(lock);
+      return sendJson(req, "{\"ok\":false,\"error\":\"node full\"}", "503 Service Unavailable");
+    }
     memset(r, 0, sizeof(*r));
     r->used = true;
     copyField(r->from, from, 4);
@@ -444,19 +684,17 @@ esp_err_t apiSend(httpd_req_t *req) {
     copyField(r->code, code, 4);
     r->people = constrain((int)(doc["people"] | 1), 1, 99);
     r->injured = constrain((int)(doc["injured"] | 0), 0, 99);
+    r->hasGps = hasGps;
     r->lat = lat;
     r->lon = lon;
-    r->acc = constrain((int)(doc["acc"] | 0), 0, 9999);
-    copyField(r->loc, doc["loc"] | "", LIM_LOC);
+    r->acc = hasGps ? constrain((int)(doc["acc"] | 0), 0, 9999) : 0;
+    copyField(r->loc, locIn, LIM_LOC);
     copyField(r->name, doc["name"] | "", LIM_NAME);
-    copyField(r->text, doc["text"] | "", LIM_TEXT);
+    // The message gets what is left of the shared budget (the phone already keeps to it).
+    copyField(r->text, doc["text"] | "", min(LIM_TEXT, LIM_TOTAL - (int)strlen(r->loc) - (int)strlen(r->name)));
     r->createdAt = millis();
     r->nextTxAt = millis();
     r->status = ST_QUEUED;
-  } else if (r->status == ST_FAILED) {          // manual retry from the phone
-    r->status = ST_QUEUED;
-    r->tries = 0;
-    r->nextTxAt = millis();
   }
   String out = String("{\"ok\":true,\"status\":\"") + STATUS_NAME[r->status] + "\"}";
   xSemaphoreGive(lock);
@@ -472,6 +710,7 @@ esp_err_t apiStatus(httpd_req_t *req) {
   doc["node"]["id"] = nodeId;
   doc["node"]["lora"] = loraOk;
   doc["node"]["clients"] = WiFi.softAPgetStationNum();
+  doc["node"]["bars"] = linkBars();
   JsonArray msgs = doc["messages"].to<JsonArray>();
   JsonArray reps = doc["replies"].to<JsonArray>();
   xSemaphoreTake(lock, portMAX_DELAY);
@@ -480,12 +719,24 @@ esp_err_t apiStatus(httpd_req_t *req) {
     JsonObject m = msgs.add<JsonObject>();
     m["id"] = r.id;
     m["status"] = STATUS_NAME[r.status];
-    if (r.hasReply) {
-      JsonObject p = reps.add<JsonObject>();
-      p["ref"] = r.id;
-      p["seq"] = r.replySeq;
-      p["text"] = r.reply;
-    }
+    m["tries"] = r.tries;
+  }
+  for (auto &x : replies) {
+    if (!x.used || strcmp(x.from, from) != 0) continue;
+    Report *r = findReport(x.from, x.id);
+    JsonObject p = reps.add<JsonObject>();
+    p["ref"] = x.id;
+    p["seq"] = x.n;
+    p["text"] = x.text;
+    p["seen"] = r && x.n <= r->seenN;
+  }
+  JsonArray fol = doc["followups"].to<JsonArray>();
+  for (auto &f : followups) {
+    if (!f.used || strcmp(f.from, from) != 0) continue;
+    JsonObject o = fol.add<JsonObject>();
+    o["ref"] = f.id;
+    o["n"] = f.n;
+    o["status"] = f.acked ? "ack" : f.tries ? "sent" : "queued";
   }
   xSemaphoreGive(lock);
   String out;
@@ -493,13 +744,101 @@ esp_err_t apiStatus(httpd_req_t *req) {
   return sendJson(req, out);
 }
 
-// ---------------- DNS ----------------
-// Every name resolves to this node (that is what makes the captive portal work), with two exceptions:
-//  - iCloud Private Relay names get NXDOMAIN. Apple documents this as the way for a network to tell
-//    iPhones not to use the relay; otherwise they keep trying to tunnel through the node over TLS.
-//  - AAAA queries get an empty answer: the node has no IPv6, a fake answer only delays the phone.
-const char *DNS_NXDOMAIN[] = {"mask.icloud.com", "mask-h2.icloud.com", "mask-api.icloud.com"};
+// POST /api/seen {from, id, n}: the phone displayed reply n. The node tells the centre (V).
+esp_err_t apiSeen(httpd_req_t *req) {
+  char body[129];
+  int len = req->content_len;
+  if (len <= 0 || len > 128) return sendJson(req, "{\"ok\":false}", "400 Bad Request");
+  int got = 0;
+  while (got < len) {
+    int n = httpd_req_recv(req, body + got, len - got);
+    if (n <= 0) { if (n == HTTPD_SOCK_ERR_TIMEOUT) continue; return ESP_FAIL; }
+    got += n;
+  }
+  body[got] = 0;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return sendJson(req, "{\"ok\":false}", "400 Bad Request");
+  uint16_t id = doc["id"] | 0, num = doc["n"] | 0;
+  xSemaphoreTake(lock, portMAX_DELAY);
+  Report *r = findReport(doc["from"] | "", id);
+  // The phone shows replies in order, so seeing n means 1..n were seen.
+  bool ok = r && findReply(r->from, id, num);
+  if (ok && num > r->seenN) {
+    r->seenN = num;
+    r->seenAcked = false;
+    r->seenTries = 0;
+    r->seenNextAt = millis();
+  }
+  xSemaphoreGive(lock);
+  return sendJson(req, ok ? "{\"ok\":true}" : "{\"ok\":false}");
+}
 
+// POST /api/followup {from, id, n, text}: a message to the centre about report id (numbered by the
+// phone, so a repeated request is not stored twice). 404 when the node does not know the report:
+// the phone then sends the report again first.
+esp_err_t apiFollowup(httpd_req_t *req) {
+  char body[512];
+  int len = req->content_len;
+  if (len <= 0 || len >= (int)sizeof(body)) return sendJson(req, "{\"ok\":false}", "400 Bad Request");
+  int got = 0;
+  while (got < len) {
+    int n = httpd_req_recv(req, body + got, len - got);
+    if (n <= 0) { if (n == HTTPD_SOCK_ERR_TIMEOUT) continue; return ESP_FAIL; }
+    got += n;
+  }
+  body[got] = 0;
+  JsonDocument doc;
+  if (deserializeJson(doc, body)) return sendJson(req, "{\"ok\":false}", "400 Bad Request");
+  const char *from = doc["from"] | "";
+  const char *text = doc["text"] | "";
+  uint16_t id = doc["id"] | 0;
+  int num = doc["n"] | 0;
+  if (strlen(from) != 4 || !strlen(text) || num < 1 || num > 255)
+    return sendJson(req, "{\"ok\":false,\"error\":\"bad fields\"}", "400 Bad Request");
+  xSemaphoreTake(lock, portMAX_DELAY);
+  if (!findReport(from, id)) {
+    xSemaphoreGive(lock);
+    return sendJson(req, "{\"ok\":false,\"error\":\"unknown report\"}", "404 Not Found");
+  }
+  Followup *f = findFollowup(from, id, num);
+  if (!f) {
+    f = allocFollowup();
+    if (!f) {
+      xSemaphoreGive(lock);
+      return sendJson(req, "{\"ok\":false,\"error\":\"node full\"}", "503 Service Unavailable");
+    }
+    memset(f, 0, sizeof(*f));
+    f->used = true;
+    copyField(f->from, from, 4);
+    f->id = id;
+    f->n = num;
+    copyField(f->text, text, LIM_FOLLOW);
+    f->createdAt = millis();
+    f->nextTxAt = millis();
+  }
+  xSemaphoreGive(lock);
+  return sendJson(req, "{\"ok\":true}");
+}
+
+// ---------------- DNS ----------------
+// Only names the portal needs resolve to this node: the form's own domain and the hosts phones and
+// laptops use to detect a captive portal. Everything else gets NXDOMAIN at once. Resolving every name
+// to the node made phone apps open dozens of TLS connections to it (push, iCloud, updates); each
+// failed handshake costs ~40 KB of RAM and a socket, and the form then took a minute to load.
+// iCloud Private Relay names are not listed, so iPhones skip the relay (Apple's documented signal).
+// AAAA queries get an empty answer: the node has no IPv6.
+const char *DNS_PORTAL_HOSTS[] = {
+  // Apple
+  "captive.apple.com", "www.apple.com", "www.appleiphonecell.com", "www.itools.info", "www.ibook.info",
+  "www.airport.us", "www.thinkdifferent.us",
+  // Android, Chrome, Samsung, Xiaomi, Huawei
+  "connectivitycheck.gstatic.com", "connectivitycheck.android.com", "clients1.google.com", "clients3.google.com",
+  "www.google.com", "play.googleapis.com", "www.gstatic.com", "connect.rom.miui.com",
+  "connectivitycheck.platform.hicloud.com",
+  // Windows, Firefox, Linux
+  "www.msftconnecttest.com", "msftconnecttest.com", "www.msftncsi.com", "detectportal.firefox.com",
+  "nmcheck.gnome.org", "connectivity-check.ubuntu.com", "network-test.debian.org",
+};
 void dnsAnswer(AsyncUDPPacket &pkt) {
   const uint8_t *q = pkt.data();
   size_t len = pkt.length();
@@ -519,11 +858,8 @@ void dnsAnswer(AsyncUDPPacket &pkt) {
   uint16_t qtype = (q[i] << 8) | q[i + 1];
   size_t qend = i + 4;                             // after QTYPE and QCLASS
 
-  bool blocked = false;
-  for (const char *b : DNS_NXDOMAIN) {
-    size_t bl = strlen(b);
-    if (strcmp(name, b) == 0 || (n > bl && name[n - bl - 1] == '.' && strcmp(name + n - bl, b) == 0)) blocked = true;
-  }
+  bool blocked = strcasecmp(name, formHost.c_str()) != 0;
+  for (const char *h : DNS_PORTAL_HOSTS) if (strcmp(name, h) == 0) blocked = false;
 
   uint8_t out[420];
   memcpy(out, q, qend);
@@ -565,7 +901,7 @@ void startHttps() {
   tlsKey = readFile("/tls/key.pem");
   String host = readFile("/tls/host.txt");
   host.trim();
-  if (host.length()) formUrl = "https://" + host + "/";
+  if (host.length()) { formUrl = "https://" + host + "/"; formHost = host; }
   if (!tlsCert.length() || !tlsKey.length()) {
     Serial.println("HTTPS disabled: /tls/cert.pem or /tls/key.pem missing (run upload-fs.sh)");
     return;
@@ -582,13 +918,18 @@ void startHttps() {
 
   httpd_uri_t send = {.uri = "/api/send", .method = HTTP_POST, .handler = apiSend, .user_ctx = NULL};
   httpd_uri_t status = {.uri = "/api/status", .method = HTTP_GET, .handler = apiStatus, .user_ctx = NULL};
+  httpd_uri_t seen = {.uri = "/api/seen", .method = HTTP_POST, .handler = apiSeen, .user_ctx = NULL};
+  httpd_uri_t follow = {.uri = "/api/followup", .method = HTTP_POST, .handler = apiFollowup, .user_ctx = NULL};
   httpd_uri_t any = {.uri = "/*", .method = HTTP_GET, .handler = httpsGet, .user_ctx = NULL};
   httpd_register_uri_handler(httpsServer, &send);
   httpd_register_uri_handler(httpsServer, &status);
+  httpd_register_uri_handler(httpsServer, &seen);
+  httpd_register_uri_handler(httpsServer, &follow);
   httpd_register_uri_handler(httpsServer, &any);
 }
 
 void startLora() {
+  if (!macKey && !initPacketAuth()) { Serial.println("Packet auth init FAILED - radio disabled"); return; }
   LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
   if (!LoRa.begin(LORA_FREQ)) { Serial.println("LoRa init FAILED - check wiring"); return; }
   LoRa.setSpreadingFactor(LORA_SF);
@@ -602,6 +943,9 @@ void startLora() {
 }
 
 void setup() {
+  // Battery life: 80 MHz is plenty for the web pages, the TLS handshake (ECDSA key) and LoRa, and
+  // draws about 20-30 mA less than the default 240 MHz.
+  setCpuFrequencyMhz(CPU_MHZ);
   Serial.begin(115200);
   lock = xSemaphoreCreateMutex();
 
@@ -624,6 +968,9 @@ void setup() {
   WiFi.softAPConfig(AP_IP, AP_IP, AP_MASK);
   WiFi.softAP(apSsid.c_str(), NULL, AP_CHANNEL, false, AP_MAX_CLIENTS);   // open network
   WiFi.setSleep(false);
+  // Wi-Fi power for the phones (WIFI_TX_POWER): full by default, because people must reach the node
+  // from as far as possible. Lower it only to save battery.
+  WiFi.setTxPower(WIFI_TX_POWER);
   // The portal stays "released" only while the phone is connected: after it leaves (or gets a new
   // DHCP lease) the next connection shows the popup again, even if the user did not forget the network.
   WiFi.onEvent([](arduino_event_id_t, arduino_event_info_t info) {
@@ -648,6 +995,7 @@ void setup() {
   startHttps();
   startLora();
   nextHeartbeatAt = millis() + 5000;
+  flightUntil = millis() + FLIGHT_AFTER_BOOT_MS;
 
   Serial.printf("MAC %02X:%02X:%02X:%02X:%02X:%02X\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
   Serial.printf("Node %s, AP \"%s\", form at %s\n", nodeId, apSsid.c_str(), formUrl.c_str());
@@ -658,7 +1006,8 @@ void loop() {
   static uint32_t aliveAt = 0;
   if (millis() - aliveAt > 30000) {         // proves loop() is running
     aliveAt = millis();
-    Serial.printf("alive lora=%d heap=%u clients=%d\n", loraOk, (unsigned)esp_get_free_heap_size(), WiFi.softAPgetStationNum());
+    Serial.printf("alive lora=%d heap=%u clients=%d foreign_dropped=%lu\n", loraOk, (unsigned)esp_get_free_heap_size(),
+                  WiFi.softAPgetStationNum(), (unsigned long)foreignDropped);
   }
   delay(2);
 }

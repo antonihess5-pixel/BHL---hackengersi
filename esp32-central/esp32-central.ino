@@ -3,20 +3,30 @@
 // Receives every report from the SOS nodes, acknowledges it at once over LoRa and shows it to the
 // operator on a web panel. The operator connects a laptop to the Wi-Fi "BHL-Centrum" (WPA2) and
 // opens http://192.168.5.1/ . From the panel they change report status and reply; replies go back
-// over LoRa to the node and the phone that sent the report, with retries until the node confirms.
+// over LoRa to the node and the phone that sent the report. A reply is resent, without giving up,
+// until the node confirms it (delivered); the node later reports when the phone has shown it (seen).
+// The operator can send several replies in a row; each one is resent on its own until delivered.
 //
 // Reports survive a restart: every event is appended to /log.txt on LittleFS and replayed at boot.
-// Every packet is also printed on the serial port (115200) as a backup log.
+// Every packet sent or received is written with date and time to /radio.txt (radio log, the panel
+// shows it at /api/radiolog) and printed on the serial port (115200).
 //
 // Wire format: see ../esp32-portal/PROTOCOL.md. Libraries: LoRa (Sandeep Mistry), ArduinoJson 7.
 // Board: "ESP32 Dev Module", default partition scheme. Same LoRa wiring as the node.
 
 #include <WiFi.h>
 #include <WebServer.h>
+#include <AsyncUDP.h>
 #include <LittleFS.h>
 #include <SPI.h>
 #include <LoRa.h>
 #include <ArduinoJson.h>
+#include <psa/crypto.h>
+#if __has_include("lora_key.h")
+#include "lora_key.h"          // shared network key, not in git: run ../gen-lora-key.sh
+#else
+#error "Missing lora_key.h: run ./gen-lora-key.sh in the repository root and share the file with the team"
+#endif
 #include <sys/time.h>
 
 // ---------------- configuration ----------------
@@ -26,26 +36,32 @@ const IPAddress AP_IP(192, 168, 5, 1);
 const IPAddress AP_MASK(255, 255, 255, 0);
 
 const int LORA_SS = 5, LORA_RST = 14, LORA_DIO0 = 26;
-const long LORA_FREQ = 433E6;
-const int LORA_SF = 9;
+const long LORA_FREQ = 434.5E6;      // away from the crowded 433.0-433.2 MHz defaults, inside 433.05-434.79
+const int LORA_SF = 10;
 const long LORA_BW = 125E3;
 const int LORA_CR = 5;
-const int LORA_SYNC = 0x42;
-// EU 433.05-434.79 MHz (ERC Rec 70-03): max 10 mW e.r.p. and 10% duty cycle. Do not raise.
-const int LORA_TX_DBM = 10;
+const int LORA_SYNC = 0xB5;          // private sync word: first filter, the HMAC tag below is the real one
+// 20 dBm (100 mW, the SX1278 maximum) is used under an amateur radio licence (70 cm band) held by
+// the team's operator. Without a licence the 433.05-434.79 MHz ISM band allows only 10 mW e.r.p.
+// (ERC Rec 70-03): set 10 here. The 10% duty cycle is kept either way.
+const int LORA_TX_DBM = 20;
 const int DUTY_CYCLE_PCT = 10;
 
 const int MAX_REPORTS = 60;
 const int MAX_NODES = 16;
-const int REPLY_TRIES = 4;
-const uint32_t REPLY_RETRY_MS[REPLY_TRIES] = {6000, 15000, 40000, 40000};
+// Gaps between reply retries: 6 s, 15 s, 30 s, then every 60 s, plus up to 3 s of jitter. Never given up.
+const uint32_t REPLY_RETRY_MS[] = {6000, 15000, 30000, 60000};
 const size_t LOG_COMPACT_BYTES = 150 * 1024;
+const size_t RADIO_LOG_BYTES = 200 * 1024;     // /radio.txt rotates to /radio.old at this size
 
-const int LIM_LOC = 60, LIM_NAME = 30, LIM_TEXT = 100, LIM_REPLY = 160;
+const int LIM_LOC = 120, LIM_NAME = 30, LIM_TEXT = 160, LIM_REPLY = 160, LIM_FOLLOW = 160;
+const int MAX_FOLLOWUPS = 120;
+const int MAX_REPLIES = 100;      // statically allocated: more does not fit in DRAM
 
 // ---------------- state ----------------
-enum ReplyStatus : uint8_t { RP_NONE, RP_SENDING, RP_DELIVERED, RP_FAILED };
-const char *REPLY_NAME[] = {"none", "sending", "delivered", "failed"};
+// RP_FAILED is kept only so old log lines still parse; it is treated as sending.
+enum ReplyStatus : uint8_t { RP_NONE, RP_SENDING, RP_DELIVERED, RP_FAILED, RP_SEEN };
+const char *REPLY_NAME[] = {"none", "sending", "delivered", "sending", "seen"};
 const char *STATE_NAME[] = {"new", "accepted", "progress", "closed"};
 
 struct Report {
@@ -54,6 +70,7 @@ struct Report {
   char node[6], from[5], code[5];
   uint16_t id;
   uint8_t people, injured;
+  bool hasGps;               // false: no position, loc is an address typed by the user
   double lat, lon;
   uint16_t acc;
   char loc[LIM_LOC + 1], name[LIM_NAME + 1], text[LIM_TEXT + 1];
@@ -63,10 +80,7 @@ struct Report {
   uint32_t ms;               // millis() at first reception (this boot)
   uint16_t dupes;
   uint8_t state;
-  char reply[LIM_REPLY + 1];
-  ReplyStatus replyStatus;
-  uint8_t replyTries;
-  uint32_t replyNextAt;
+  uint16_t replyN;           // number of the last reply to this report (1, 2, ...), carried in R/K/V/W
   uint32_t seq;
 };
 
@@ -78,11 +92,42 @@ struct Node {
   float snr;
   uint8_t clients, pending;
   uint32_t uptimeMin;
+  uint32_t flightLeft;       // seconds of flight mode left on the node (H field 8), 0 = normal
+  int32_t flightWant;        // flight mode the operator asked for (seconds, 0 = off), -1 = nothing to send
+  bool hasDown;              // the node reported how well it hears the centre (H fields 6-7)
+  int16_t downRssi;
+  float downSnr;
   uint32_t seq;
 };
 
 Report reports[MAX_REPORTS];
 Node nodes[MAX_NODES];
+
+// Follow-up messages from the person who sent a report (F packets), numbered per report by the phone.
+struct Followup {
+  bool used;
+  char key[20];
+  uint8_t n;
+  char text[LIM_FOLLOW + 1];
+  uint32_t at;               // epoch seconds, 0 if the clock was not set yet
+  uint32_t ms;               // millis() at reception (this boot), 0 after a restart
+  uint32_t seq;
+};
+Followup followups[MAX_FOLLOWUPS];
+
+// Replies from the operator, numbered per report. Each is resent on its own until the node answers K.
+struct Reply {
+  bool used;
+  char key[20];
+  uint16_t n;
+  char text[LIM_REPLY + 1];
+  ReplyStatus status;
+  uint16_t tries;
+  uint32_t nextAt;
+  uint32_t at;               // epoch seconds, 0 if the clock was not set yet
+  uint32_t ms;               // millis() when queued (this boot), 0 after a restart
+};
+Reply replies[MAX_REPLIES];
 uint32_t seqCounter = 1;
 bool loraOk = false;
 bool replaying = false;
@@ -94,6 +139,7 @@ TxItem txQueue[TXQ_LEN];
 int txqCount = 0;
 
 WebServer server(80);
+AsyncUDP dnsUdp;
 
 // ---------------- helpers ----------------
 uint32_t epochNow() {
@@ -140,6 +186,42 @@ Report *allocReport() {
   return oldest;
 }
 
+Reply *findReply(const char *key, uint16_t n) {
+  for (auto &x : replies) if (x.used && x.n == n && strcmp(x.key, key) == 0) return &x;
+  return NULL;
+}
+
+// Free slot, else the oldest delivered reply of a report that is gone or closed, else any delivered one.
+// Replies still on their way are never dropped: NULL then.
+Reply *allocReply() {
+  for (auto &x : replies) if (!x.used) return &x;
+  Reply *best = NULL;
+  int bestRank = 9;
+  for (auto &x : replies) {
+    if (x.status == RP_SENDING) continue;
+    Report *r = findReport(x.key);
+    int rank = !r ? 0 : r->state == 3 ? 1 : 2;
+    if (rank < bestRank) { best = &x; bestRank = rank; }
+  }
+  return best;
+}
+
+// Summary for the list: "sending" while any reply is on its way, else the state of the last one.
+ReplyStatus replySummary(const Report &r) {
+  ReplyStatus last = RP_NONE;
+  uint16_t lastN = 0;
+  for (auto &x : replies) {
+    if (!x.used || strcmp(x.key, r.key) != 0) continue;
+    if (x.status == RP_SENDING || x.status == RP_FAILED) return RP_SENDING;
+    if (x.n >= lastN) { lastN = x.n; last = x.status; }
+  }
+  return last;
+}
+
+String replyLogLine(const Reply &x) {
+  return String("R|") + x.key + "|" + (int)x.status + "|" + x.n + "|" + x.at + "|" + x.text;
+}
+
 Node *touchNode(const char *id, int rssi, float snr) {
   Node *slot = NULL, *oldest = NULL;
   for (auto &n : nodes) {
@@ -148,7 +230,7 @@ Node *touchNode(const char *id, int rssi, float snr) {
     if (n.used && (!oldest || n.lastMs < oldest->lastMs)) oldest = &n;
   }
   if (!slot) slot = oldest;
-  if (!slot->used || strcmp(slot->id, id) != 0) { memset(slot, 0, sizeof(*slot)); slot->used = true; copyField(slot->id, id, 5); }
+  if (!slot->used || strcmp(slot->id, id) != 0) { memset(slot, 0, sizeof(*slot)); slot->used = true; copyField(slot->id, id, 5); slot->flightWant = -1; }
   slot->lastMs = millis();
   slot->rssi = rssi;
   slot->snr = snr;
@@ -174,16 +256,46 @@ void appendLog(const String &line) {
     for (auto &r : reports) {
       if (!r.used) continue;
       char buf[400];
-      snprintf(buf, sizeof(buf), "M|%lu|%d|%.1f|M|%s|%s|%u|%s|%u|%u|%.5f|%.5f|%u|%s|%s|%s",
+      char pos[40] = "||";
+      if (r.hasGps) snprintf(pos, sizeof(pos), "%.5f|%.5f|%u", r.lat, r.lon, r.acc);
+      snprintf(buf, sizeof(buf), "M|%lu|%d|%.1f|M|%s|%s|%u|%s|%u|%u|%s|%s|%s|%s",
                (unsigned long)r.at, r.rssi, r.snr, r.node, r.from, r.id, r.code, r.people, r.injured,
-               r.lat, r.lon, r.acc, r.loc, r.name, r.text);
+               pos, r.loc, r.name, r.text);
       o.println(buf);
       o.printf("S|%s|%u\n", r.key, r.state);
-      if (r.replyStatus != RP_NONE) o.printf("R|%s|%u|%s\n", r.key, (unsigned)r.replyStatus, r.reply);
     }
+    for (auto &x : replies)
+      if (x.used && findReport(x.key)) o.println(replyLogLine(x));
+    for (auto &f : followups)
+      if (f.used && findReport(f.key)) o.printf("F|%s|%u|%lu|%s\n", f.key, f.n, (unsigned long)f.at, f.text);
     o.close();
     LittleFS.remove("/log.txt");
     LittleFS.rename("/log.tmp", "/log.txt");
+  }
+}
+
+// ---------------- radio log ----------------
+// One line per packet: "2026-12-05 19:45:51 RX -56 dBm SNR 13.8 K|51376|7B41|1|1".
+// Before the panel set the clock the time is the uptime: "+00:05:12".
+void radioLog(const char *dir, const String &pkt, int rssi = 0, float snr = 0) {
+  char when[24];
+  time_t t = time(NULL);
+  if (epochNow()) {
+    strftime(when, sizeof(when), "%Y-%m-%d %H:%M:%S", localtime(&t));
+  } else {
+    uint32_t sec = millis() / 1000;
+    snprintf(when, sizeof(when), "+%02lu:%02lu:%02lu", (unsigned long)(sec / 3600), (unsigned long)(sec / 60 % 60),
+             (unsigned long)(sec % 60));
+  }
+  File f = LittleFS.open("/radio.txt", "a");
+  if (!f) return;
+  if (strcmp(dir, "RX") == 0) f.printf("%s RX %d dBm SNR %.1f %s\n", when, rssi, snr, pkt.c_str());
+  else f.printf("%s %s %s\n", when, dir, pkt.c_str());
+  size_t size = f.size();
+  f.close();
+  if (size > RADIO_LOG_BYTES) {
+    LittleFS.remove("/radio.old");
+    LittleFS.rename("/radio.txt", "/radio.old");
   }
 }
 
@@ -214,6 +326,7 @@ void onReport(char **f, int n, int rssi, float snr, uint32_t at) {
   copyField(r->code, f[4], 4);
   r->people = atoi(f[5]);
   r->injured = atoi(f[6]);
+  r->hasGps = strlen(f[7]) > 0 && strlen(f[8]) > 0;   // empty lat/lon: address typed by the user
   r->lat = atof(f[7]);
   r->lon = atof(f[8]);
   r->acc = atoi(f[9]);
@@ -225,6 +338,28 @@ void onReport(char **f, int n, int rssi, float snr, uint32_t at) {
   r->at = at;
   r->ms = millis();
   r->seq = seqCounter++;
+}
+
+Followup *findFollowup(const char *key, uint8_t n) {
+  for (auto &f : followups) if (f.used && f.n == n && strcmp(f.key, key) == 0) return &f;
+  return NULL;
+}
+
+// Store follow-up n of report key; false if it was already stored.
+bool storeFollowup(const char *key, uint8_t n, const char *text, uint32_t at) {
+  if (findFollowup(key, n)) return false;
+  Followup *slot = NULL;
+  for (auto &f : followups) if (!f.used) { slot = &f; break; }
+  if (!slot) for (auto &f : followups) if (!slot || f.seq < slot->seq) slot = &f;   // full: drop the oldest
+  memset(slot, 0, sizeof(*slot));
+  slot->used = true;
+  copyField(slot->key, key, sizeof(slot->key) - 1);
+  slot->n = n;
+  copyField(slot->text, text, LIM_FOLLOW);
+  slot->at = at;
+  slot->ms = replaying ? 0 : millis();
+  slot->seq = seqCounter++;
+  return true;
 }
 
 void handlePacket(const char *raw, int rssi, float snr) {
@@ -249,23 +384,98 @@ void handlePacket(const char *raw, int rssi, float snr) {
     }
     onReport(f, n, rssi, snr, at);
     if (isNew) appendLog(line);
-  } else if (strcmp(f[0], "H") == 0 && n >= 5) {          // H|node|clients|uptimeMin|pending
-    node->clients = atoi(f[2]);
-    node->uptimeMin = atoi(f[3]);
-    node->pending = atoi(f[4]);
-  } else if (strcmp(f[0], "K") == 0 && n >= 4) {          // K|node|from|ref : reply delivered
+  } else if (strcmp(f[0], "F") == 0 && n >= 6) {          // F|node|from|ref|n|text : follow-up from the phone
     char key[20];
     snprintf(key, sizeof(key), "%s:%s:%s", f[1], f[2], f[3]);
     Report *r = findReport(key);
-    if (r && r->replyStatus != RP_DELIVERED) {
-      r->replyStatus = RP_DELIVERED;
-      r->seq = seqCounter++;
-      appendLog(String("R|") + key + "|" + (int)RP_DELIVERED + "|" + r->reply);
+    int num = atoi(f[4]);
+    if (r && num > 0 && num < 256) {           // unknown report: no G, the node retries later
+      uint32_t at = epochNow();
+      if (storeFollowup(key, num, f[5], at)) {
+        r->seq = seqCounter++;
+        appendLog(String("F|") + key + "|" + num + "|" + at + "|" + f[5]);
+      }
+      queuePacket(String("G|") + f[1] + "|" + f[2] + "|" + f[3] + "|" + f[4], 150);   // confirm every copy
+    }
+  } else if (strcmp(f[0], "H") == 0 && n >= 5) {
+    // H|node|clients|uptimeMin|pending|downRssi|downSnr ; the last two are empty when the node has
+    // not heard the centre lately. The answer P|node|rssi|snr tells the node how well it is heard,
+    // so the node knows the link quality in both directions.
+    node->clients = atoi(f[2]);
+    node->uptimeMin = atoi(f[3]);
+    node->pending = atoi(f[4]);
+    node->hasDown = n >= 7 && strlen(f[5]) && strlen(f[6]);
+    if (node->hasDown) { node->downRssi = atoi(f[5]); node->downSnr = atof(f[6]); }
+    node->flightLeft = n >= 8 ? strtoul(f[7], NULL, 10) : 0;
+    char pong[48];
+    snprintf(pong, sizeof(pong), "P|%s|%d|%.1f", f[1], rssi, snr);
+    queuePacket(pong, 150);
+    // Flight mode change asked in the panel: sent after each heartbeat until the node reports it.
+    if (node->flightWant >= 0) {
+      if ((node->flightWant > 0) == (node->flightLeft > 0)) node->flightWant = -1;
+      else queuePacket(String("T|") + f[1] + "|flight|" + node->flightWant, 300);
+    }
+  } else if ((strcmp(f[0], "K") == 0 || strcmp(f[0], "V") == 0) && n >= 5) {
+    // K|node|from|ref|n : node stored reply n.   V|node|from|ref|n : the phone showed reply n.
+    bool seen = f[0][0] == 'V';
+    char key[20];
+    snprintf(key, sizeof(key), "%s:%s:%s", f[1], f[2], f[3]);
+    Report *r = findReport(key);
+    uint16_t num = atoi(f[4]);
+    if (seen) queuePacket(String("W|") + f[1] + "|" + f[2] + "|" + f[3] + "|" + f[4], 150);   // confirm every copy
+    // K confirms reply n. V n: the phone shows replies in order, so 1..n were all seen.
+    for (auto &x : replies) {
+      if (!x.used || strcmp(x.key, key) != 0) continue;
+      if (seen ? x.n > num : x.n != num) continue;
+      ReplyStatus next = seen ? RP_SEEN : RP_DELIVERED;
+      if (x.status == RP_SEEN || x.status == next) continue;
+      x.status = next;
+      if (r) r->seq = seqCounter++;
+      appendLog(replyLogLine(x));
     }
   }
 }
 
 // ---------------- radio ----------------
+// ---------------- packet authentication ----------------
+// Every packet ends with a 4-byte tag: HMAC-SHA256(LORA_KEY, text), truncated. Packets from other
+// LoRa devices (other networks, other teams) and forged packets fail the check and are dropped.
+const int TAG_LEN = 4;
+uint32_t foreignDropped = 0;
+
+psa_key_id_t macKey = 0;
+
+bool initPacketAuth() {
+  if (psa_crypto_init() != PSA_SUCCESS) return false;
+  psa_key_attributes_t attr = PSA_KEY_ATTRIBUTES_INIT;
+  psa_set_key_usage_flags(&attr, PSA_KEY_USAGE_SIGN_MESSAGE);
+  psa_set_key_algorithm(&attr, PSA_ALG_HMAC(PSA_ALG_SHA_256));
+  psa_set_key_type(&attr, PSA_KEY_TYPE_HMAC);
+  return psa_import_key(&attr, LORA_KEY, sizeof(LORA_KEY), &macKey) == PSA_SUCCESS;
+}
+
+void packetTag(const uint8_t *msg, size_t len, uint8_t *tag) {
+  uint8_t full[32] = {0};
+  size_t outLen = 0;
+  psa_mac_compute(macKey, PSA_ALG_HMAC(PSA_ALG_SHA_256), msg, len, full, sizeof(full), &outLen);
+  memcpy(tag, full, TAG_LEN);
+}
+
+// Read the received packet into buf (text, NUL-terminated). False if it is not from our network.
+bool readAuthenticPacket(char *buf, int bufSize) {
+  uint8_t raw[256];
+  int n = 0;
+  while (LoRa.available() && n < (int)sizeof(raw)) raw[n++] = LoRa.read();
+  if (n <= TAG_LEN || n - TAG_LEN >= bufSize) { foreignDropped++; return false; }
+  uint8_t tag[TAG_LEN], diff = 0;
+  packetTag(raw, n - TAG_LEN, tag);
+  for (int i = 0; i < TAG_LEN; i++) diff |= tag[i] ^ raw[n - TAG_LEN + i];   // constant time
+  if (diff) { foreignDropped++; return false; }
+  memcpy(buf, raw, n - TAG_LEN);
+  buf[n - TAG_LEN] = 0;
+  return true;
+}
+
 // Transmission is asynchronous: a radio that never reports "TX done" (bad wiring, supply dip)
 // must not freeze loop(). After TX_TIMEOUT_MS the module is restarted.
 const uint32_t TX_TIMEOUT_MS = 3000;
@@ -283,10 +493,12 @@ bool radioBusy() {
     txBusy = false;
     txAllowedAt = millis() + airtime * (100 - DUTY_CYCLE_PCT) / DUTY_CYCLE_PCT;
     Serial.printf("TX %ums %s\n", airtime, txText.c_str());
+    radioLog("TX", txText);
     return false;
   }
   if (millis() - txStartMs > TX_TIMEOUT_MS) {
     Serial.printf("TX timeout, restarting LoRa: %s\n", txText.c_str());
+    radioLog("TX-BLAD", txText);
     txBusy = false;
     LoRa.end();
     loraOk = false;
@@ -300,7 +512,11 @@ bool radioBusy() {
 bool radioSend(const String &p) {
   if (!loraOk || txBusy || millis() < txAllowedAt) return false;
   if (!LoRa.beginPacket()) return false;
+  if (p.length() > 255 - TAG_LEN) return false;   // never send a packet the radio would cut
+  uint8_t tag[TAG_LEN];
+  packetTag((const uint8_t *)p.c_str(), p.length(), tag);
   LoRa.print(p);
+  LoRa.write(tag, TAG_LEN);
   LoRa.endPacket(true);                     // async: completion is checked in radioBusy()
   txBusy = true;
   txStartMs = millis();
@@ -314,12 +530,11 @@ void serviceRadio() {
   int size = LoRa.parsePacket();
   if (size) {
     char buf[256];
-    int n = 0;
-    while (LoRa.available() && n < 255) buf[n++] = (char)LoRa.read();
-    buf[n] = 0;
+    if (!readAuthenticPacket(buf, sizeof(buf))) return;   // other network or forged: ignore
     int rssi = LoRa.packetRssi();
     float snr = LoRa.packetSnr();
     Serial.printf("RX rssi=%d snr=%.1f %s\n", rssi, snr, buf);
+    radioLog("RX", buf, rssi, snr);
     handlePacket(buf, rssi, snr);
   }
 
@@ -334,19 +549,17 @@ void serviceRadio() {
     return;
   }
 
-  for (auto &r : reports) {
-    if (!r.used || r.replyStatus != RP_SENDING) continue;
-    if ((int32_t)(millis() - r.replyNextAt) < 0) continue;
-    if (r.replyTries >= REPLY_TRIES) {
-      r.replyStatus = RP_FAILED;
-      r.seq = seqCounter++;
-      appendLog(String("R|") + r.key + "|" + (int)RP_FAILED + "|" + r.reply);
-      continue;
-    }
-    String pkt = String("R|") + r.node + "|" + r.from + "|" + r.id + "|" + r.reply;
+  for (auto &x : replies) {
+    if (!x.used || (x.status != RP_SENDING && x.status != RP_FAILED)) continue;
+    if ((int32_t)(millis() - x.nextAt) < 0) continue;
+    Report *r = findReport(x.key);
+    if (!r) { x.status = RP_DELIVERED; continue; }   // report gone (slot reused): stop resending
+    String pkt = String("R|") + r->node + "|" + r->from + "|" + r->id + "|" + x.n + "|" + x.text;
     if (radioSend(pkt)) {
-      r.replyNextAt = millis() + REPLY_RETRY_MS[r.replyTries] + random(0, 3000);
-      r.replyTries++;
+      const int steps = sizeof(REPLY_RETRY_MS) / sizeof(REPLY_RETRY_MS[0]);
+      x.nextAt = millis() + REPLY_RETRY_MS[x.tries < steps ? x.tries : steps - 1] + random(0, 3000);
+      x.tries++;
+      r->seq = seqCounter++;                 // panel shows the progress
     }
     return;
   }
@@ -379,15 +592,35 @@ void replayLog() {
       if (splitFields(buf, h, 3) < 3) continue;
       Report *r = findReport(h[1]);
       if (r) r->state = atoi(h[2]);
-    } else if (buf[0] == 'R') {              // R|key|status|text
-      char *h[4];
-      if (splitFields(buf, h, 4) < 4) continue;
+    } else if (buf[0] == 'F') {              // F|key|n|epoch|text
+      char *h[5];
+      if (splitFields(buf, h, 5) < 5 || !findReport(h[1])) continue;
+      storeFollowup(h[1], atoi(h[2]), h[4], strtoul(h[3], NULL, 10));
+    } else if (buf[0] == 'R') {
+      // R|key|status|n|epoch|text; older logs: R|key|status|n|text and R|key|status|text.
+      // Reply text never contains '|' (copyField), so the field count tells the formats apart.
+      char *h[6];
+      int hn = splitFields(buf, h, 6);
+      if (hn < 4) continue;
       Report *r = findReport(h[1]);
-      if (r) {
-        copyField(r->reply, h[3], LIM_REPLY);
-        int st = atoi(h[2]);
-        r->replyStatus = st == RP_SENDING ? RP_FAILED : (ReplyStatus)st;   // unfinished sends count as failed
+      if (!r) continue;
+      uint16_t num = hn >= 5 ? atoi(h[3]) : 1;
+      Reply *x = findReply(h[1], num);
+      if (!x && !(x = allocReply())) continue;
+      if (!x->used || x->n != num || strcmp(x->key, h[1]) != 0) {
+        memset(x, 0, sizeof(*x));
+        x->used = true;
+        copyField(x->key, h[1], sizeof(x->key) - 1);
+        x->n = num;
       }
+      copyField(x->text, hn == 6 ? h[5] : hn == 5 ? h[4] : h[3], LIM_REPLY);
+      if (hn == 6) x->at = strtoul(h[4], NULL, 10);
+      int st = atoi(h[2]);
+      // Unfinished (or old "failed") sends resume after the restart.
+      x->status = (st == RP_SENDING || st == RP_FAILED) ? RP_SENDING : (ReplyStatus)st;
+      x->tries = 0;
+      x->nextAt = millis() + 5000;
+      if (num > r->replyN) r->replyN = num;
     }
   }
   f.close();
@@ -404,23 +637,42 @@ void sendJson(int code, const String &body) {
 
 void apiState() {
   uint32_t since = server.hasArg("since") ? strtoul(server.arg("since").c_str(), NULL, 10) : 0;
+  if (!since) Serial.printf("Panel opened from %s\n", server.client().remoteIP().toString().c_str());
   JsonDocument doc;
   doc["seq"] = seqCounter;
   doc["nowMs"] = millis();
   doc["epoch"] = epochNow();
   doc["lora"] = loraOk;
+  doc["sf"] = LORA_SF;
+  doc["txDbm"] = LORA_TX_DBM;
   JsonArray reps = doc["reports"].to<JsonArray>();
   for (auto &r : reports) {
     if (!r.used || r.seq < since) continue;
     JsonObject o = reps.add<JsonObject>();
     o["key"] = r.key; o["node"] = r.node; o["from"] = r.from; o["id"] = r.id;
     o["code"] = r.code; o["people"] = r.people; o["injured"] = r.injured;
-    o["lat"] = serialized(String(r.lat, 5)); o["lon"] = serialized(String(r.lon, 5)); o["acc"] = r.acc;
+    if (r.hasGps) { o["lat"] = serialized(String(r.lat, 5)); o["lon"] = serialized(String(r.lon, 5)); }
+    else { o["lat"] = nullptr; o["lon"] = nullptr; }
+    o["acc"] = r.acc;
     o["loc"] = r.loc; o["name"] = r.name; o["text"] = r.text;
     o["rssi"] = r.rssi; o["snr"] = r.snr;
     o["at"] = r.at; o["ms"] = r.ms; o["dupes"] = r.dupes;
     o["state"] = STATE_NAME[r.state];
-    o["reply"] = r.reply; o["replyStatus"] = REPLY_NAME[r.replyStatus];
+    o["replyStatus"] = REPLY_NAME[replySummary(r)];
+    o["replyN"] = r.replyN;
+    JsonArray rp = o["replies"].to<JsonArray>();
+    for (auto &x : replies) {
+      if (!x.used || strcmp(x.key, r.key) != 0) continue;
+      JsonObject y = rp.add<JsonObject>();
+      y["n"] = x.n; y["text"] = x.text; y["status"] = REPLY_NAME[x.status];
+      y["tries"] = x.tries; y["at"] = x.at; y["ms"] = x.ms;
+    }
+    JsonArray fu = o["followups"].to<JsonArray>();
+    for (auto &f : followups) {
+      if (!f.used || strcmp(f.key, r.key) != 0) continue;
+      JsonObject x = fu.add<JsonObject>();
+      x["n"] = f.n; x["text"] = f.text; x["at"] = f.at; x["ms"] = f.ms;
+    }
   }
   JsonArray nd = doc["nodes"].to<JsonArray>();
   for (auto &n : nodes) {
@@ -428,6 +680,9 @@ void apiState() {
     JsonObject o = nd.add<JsonObject>();
     o["id"] = n.id; o["lastMs"] = n.lastMs; o["rssi"] = n.rssi; o["snr"] = n.snr;
     o["clients"] = n.clients; o["uptimeMin"] = n.uptimeMin; o["pending"] = n.pending;
+    o["flightLeft"] = n.flightLeft; o["flightPending"] = n.flightWant >= 0;
+    if (n.hasDown) { o["downRssi"] = n.downRssi; o["downSnr"] = n.downSnr; }
+    else { o["downRssi"] = nullptr; o["downSnr"] = nullptr; }
   }
   String out;
   serializeJson(doc, out);
@@ -448,16 +703,38 @@ void apiReply() {
   Report *r = findReport(doc["key"] | "");
   const char *text = doc["text"] | "";
   if (!r || !strlen(text)) { sendJson(400, "{\"ok\":false,\"error\":\"unknown report or empty text\"}"); return; }
-  copyField(r->reply, text, LIM_REPLY);
-  r->replyStatus = RP_SENDING;
-  r->replyTries = 0;
-  r->replyNextAt = millis();
+  Reply *x = allocReply();
+  if (!x) { sendJson(503, "{\"ok\":false,\"error\":\"too many replies on their way\"}"); return; }
+  memset(x, 0, sizeof(*x));
+  x->used = true;
+  copyField(x->key, r->key, sizeof(x->key) - 1);
+  x->n = ++r->replyN;
+  copyField(x->text, text, LIM_REPLY);
+  x->status = RP_SENDING;
+  x->nextAt = millis();
+  x->at = epochNow();
+  x->ms = millis();
   if (r->state == 0) {                       // answering accepts the report
     r->state = 1;
     appendLog(String("S|") + r->key + "|1");
   }
   r->seq = seqCounter++;
-  appendLog(String("R|") + r->key + "|" + (int)RP_SENDING + "|" + r->reply);
+  appendLog(replyLogLine(*x));
+  sendJson(200, String("{\"ok\":true,\"n\":") + x->n + "}");
+}
+
+// POST /api/flight {node, minutes}: flight mode on the node for that long (0 = end it now). The
+// node gets it with the answer to its next heartbeat.
+void apiFlight() {
+  JsonDocument doc;
+  if (!parseBody(doc)) return;
+  const char *id = doc["node"] | "";
+  int minutes = doc["minutes"] | -1;
+  Node *nd = NULL;
+  for (auto &n : nodes) if (n.used && strcmp(n.id, id) == 0) nd = &n;
+  if (!nd || minutes < 0 || minutes > 120) { sendJson(400, "{\"ok\":false,\"error\":\"unknown node or minutes\"}"); return; }
+  nd->flightWant = minutes * 60;
+  nd->seq = seqCounter++;
   sendJson(200, "{\"ok\":true}");
 }
 
@@ -486,12 +763,83 @@ void apiTime() {
     uint32_t now = epochNow();
     for (auto &r : reports)
       if (r.used && !r.at && r.ms) { r.at = now - (millis() - r.ms) / 1000; r.seq = seqCounter++; }
+    for (auto &x : replies)
+      if (x.used && !x.at && x.ms) {
+        x.at = now - (millis() - x.ms) / 1000;
+        Report *r = findReport(x.key);
+        if (r) r->seq = seqCounter++;
+      }
+    for (auto &f : followups)
+      if (f.used && !f.at && f.ms) {
+        f.at = now - (millis() - f.ms) / 1000;
+        Report *r = findReport(f.key);
+        if (r) r->seq = seqCounter++;
+      }
   }
   sendJson(200, "{\"ok\":true}");
 }
 
+// GET /api/radiolog: the radio log as plain text, older part first.
+void apiRadioLog() {
+  server.sendHeader("Cache-Control", "no-store");
+  server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+  server.send(200, "text/plain; charset=utf-8", "");
+  char buf[1024];
+  for (const char *path : {"/radio.old", "/radio.txt"}) {
+    File f = LittleFS.open(path, "r");
+    if (!f) continue;
+    size_t n;
+    while ((n = f.read((uint8_t *)buf, sizeof(buf))) > 0) server.sendContent(buf, n);
+    f.close();
+  }
+  server.sendContent("");
+}
+
+// ---------------- DNS + captive portal ----------------
+// Every name resolves to the central unit, so a laptop or phone joining "BHL-Centrum" gets the
+// operator panel in its "sign in to network" window, and any address typed in a browser lands there.
+// The central unit has no HTTPS server, so stray TLS connections are refused at once and cost nothing.
+void dnsAnswer(AsyncUDPPacket &pkt) {
+  const uint8_t *q = pkt.data();
+  size_t len = pkt.length();
+  if (len < 17 || len > 400 || (q[2] & 0x80) || q[4] != 0 || q[5] != 1) return;
+  size_t i = 12;
+  while (i < len && q[i]) { i += q[i] + 1; }
+  if (i + 5 > len) return;
+  i++;
+  uint16_t qtype = (q[i] << 8) | q[i + 1];
+  size_t qend = i + 4;
+  uint8_t out[420];
+  memcpy(out, q, qend);
+  out[2] = 0x84 | (q[2] & 0x01);
+  out[3] = 0x80;
+  out[6] = out[7] = out[8] = out[9] = out[10] = out[11] = 0;
+  size_t o = qend;
+  if (qtype == 1) {
+    out[7] = 1;
+    const uint8_t rr[] = {0xC0, 0x0C, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, AP_IP[0], AP_IP[1], AP_IP[2], AP_IP[3]};
+    memcpy(out + o, rr, sizeof(rr));
+    o += sizeof(rr);
+  }
+  pkt.write(out, o);
+}
+
+void notFound() {
+  String host = server.hostHeader();
+  Serial.printf("HTTP %s %s%s ua=\"%.40s\"\n", server.client().remoteIP().toString().c_str(), host.c_str(),
+                server.uri().c_str(), server.header("User-Agent").c_str());
+  if (host != AP_IP.toString()) {           // OS connectivity check or a typed address: open the panel
+    server.sendHeader("Location", String("http://") + AP_IP.toString() + "/", true);
+    server.sendHeader("Cache-Control", "no-cache, no-store, must-revalidate");
+    server.send(302, "text/plain", "");
+    return;
+  }
+  server.send(404, "text/plain", "not found");
+}
+
 // ---------------- setup ----------------
 void startLora() {
+  if (!macKey && !initPacketAuth()) { Serial.println("Packet auth init FAILED - radio disabled"); return; }
   LoRa.setPins(LORA_SS, LORA_RST, LORA_DIO0);
   if (!LoRa.begin(LORA_FREQ)) { Serial.println("LoRa init FAILED - check wiring"); return; }
   LoRa.setSpreadingFactor(LORA_SF);
@@ -507,6 +855,8 @@ void startLora() {
 void setup() {
   Serial.begin(115200);
   randomSeed(esp_random());
+  setenv("TZ", "CET-1CEST,M3.5.0,M10.5.0/3", 1);   // Polish time in the radio log
+  tzset();
   if (!LittleFS.begin(true)) Serial.println("LittleFS mount failed");
   replayLog();
 
@@ -518,11 +868,25 @@ void setup() {
   server.on("/api/reply", HTTP_POST, apiReply);
   server.on("/api/status", HTTP_POST, apiSetState);
   server.on("/api/time", HTTP_POST, apiTime);
+  server.on("/api/flight", HTTP_POST, apiFlight);
+  server.on("/api/radiolog", HTTP_GET, apiRadioLog);
+  // "/" explicitly: serveStatic in this core looks for index.htm, not index.html.
+  server.on("/", HTTP_GET, []() {
+    File f = LittleFS.open("/index.html", "r");
+    if (!f) { server.send(500, "text/plain", "index.html missing - run upload-fs.sh"); return; }
+    server.sendHeader("Cache-Control", "no-cache");
+    server.streamFile(f, "text/html; charset=utf-8");
+    f.close();
+  });
   server.serveStatic("/", LittleFS, "/", "no-cache");
-  server.onNotFound([]() { server.send(404, "text/plain", "not found"); });
+  server.onNotFound(notFound);
+  const char *hdrs[] = {"User-Agent"};
+  server.collectHeaders(hdrs, 1);
   server.begin();
+  if (dnsUdp.listen(53)) dnsUdp.onPacket(dnsAnswer);
 
   startLora();
+  radioLog("START", String("centrala uruchomiona, radio ") + (loraOk ? "OK" : "NIE DZIALA"));
   Serial.printf("Central up: Wi-Fi \"%s\", panel at http://%s/\n", AP_SSID, AP_IP.toString().c_str());
 }
 
@@ -532,7 +896,8 @@ void loop() {
   static uint32_t aliveAt = 0;
   if (millis() - aliveAt > 30000) {         // proves loop() is running
     aliveAt = millis();
-    Serial.printf("alive lora=%d heap=%u clients=%d\n", loraOk, (unsigned)esp_get_free_heap_size(), WiFi.softAPgetStationNum());
+    Serial.printf("alive lora=%d heap=%u clients=%d foreign_dropped=%lu\n", loraOk, (unsigned)esp_get_free_heap_size(),
+                  WiFi.softAPgetStationNum(), (unsigned long)foreignDropped);
   }
   delay(2);
 }

@@ -7,8 +7,8 @@
           HTTPS 192.168.4.1   esp32-portal/                                       esp32-central/               HTTP 192.168.5.1
 ```
 
-- **Węzeł** (`esp32-portal/`) wystawia otwartą sieć Wi-Fi z captive portalem. Formularz działa po HTTPS, bo tylko wtedy przeglądarka udostępnia GPS. Firmware pakuje zgłoszenie w pakiet LoRa i ponawia wysyłkę, dopóki centrala go nie potwierdzi.
-- **Centrala** (`esp32-central/`) to drugi ESP32 z SX1278. Odbiera wszystkie zgłoszenia, od razu je potwierdza i udostępnia panel operatora we własnej sieci Wi-Fi chronionej hasłem. Zapisuje zgłoszenia w `/log.txt`, więc przetrwają restart. Każdy pakiet wypisuje też na porcie szeregowym.
+- **Węzeł** (`esp32-portal/`) wystawia otwartą sieć Wi-Fi z captive portalem. Formularz działa po HTTPS, bo tylko wtedy przeglądarka udostępnia GPS. Firmware pakuje zgłoszenie w pakiet LoRa i ponawia wysyłkę bez limitu prób, dopóki centrala go nie potwierdzi.
+- **Centrala** (`esp32-central/`) to drugi ESP32 z SX1278. Odbiera wszystkie zgłoszenia, od razu je potwierdza i udostępnia panel operatora we własnej sieci Wi-Fi chronionej hasłem. Zapisuje zgłoszenia w `/log.txt`, więc przetrwają restart. Każdy wysłany i odebrany pakiet zapisuje z datą i godziną w logu radiowym `/radio.txt` (patrz „Log radiowy”) i wypisuje na porcie szeregowym.
 
 ## Numer beacona
 
@@ -34,8 +34,10 @@ Centrala (najpierw zmień `AP_PASS` w `esp32-central.ino`):
 ```bash
 cd esp32-central
 arduino-cli compile --fqbn esp32:esp32:esp32 . && arduino-cli upload -p /dev/ttyUSB0 --fqbn esp32:esp32:esp32 .
-./upload-fs.sh /dev/ttyUSB0      # UWAGA: kasuje zapisane zgłoszenia (/log.txt)
+./upload-fs.sh /dev/ttyUSB0      # zachowuje zgłoszenia i log radiowy; --wipe czyści wszystko
 ```
+
+Przed pierwszą kompilacją potrzebny jest wspólny klucz sieci: `./gen-lora-key.sh` w katalogu głównym repozytorium (patrz „Bezpieczeństwo radia”).
 
 Biblioteki: `LoRa` (Sandeep Mistry) i `ArduinoJson` 7. Płytka: `ESP32 Dev Module`. Okablowanie SX1278 w obu urządzeniach jest takie samo: SCK 18, MISO 19, MOSI 23, NSS 5, RST 14, DIO0 26, zasilanie 3V3.
 
@@ -60,7 +62,9 @@ Biblioteki: `LoRa` (Sandeep Mistry) i `ArduinoJson` 7. Płytka: `ESP32 Dev Modul
   3. Przycisk prowadzi przez `/go`, który od tej chwili odpowiada systemowi „jest internet”, żeby okno nie wracało.
   4. Przeglądarka otwiera formularz HTTPS.
   5. Użytkownik zezwala na lokalizację.
-- GPS jest obowiązkowy: bez pozycji formularz nie pozwala wysłać zgłoszenia, a firmware odrzuca je bez `lat`/`lon`.
+- `portal.html` zawiera `%HOST%`. Firmware wstawia tam nazwę z `host.txt` (np. `siec-awaryjna.duckdns.org`), a bez niej `192.168.4.1`. Gdy okno logowania nie otworzy formularza, użytkownik wpisuje tę nazwę w przeglądarce.
+- Strona szuka pozycji tak długo, jak trzeba: najpierw szybki odczyt (także z sieci Wi-Fi), potem dokładny GPS, który się restartuje po każdym przekroczeniu czasu. Przy braku zgody albo wyłączonej lokalizacji pokazuje instrukcję dla iPhone'a albo Androida.
+- Gdy GPS nie działa, użytkownik może wpisać adres i opis miejsca. Strona ostrzega, że to gorsze rozwiązanie: ratownicy z innych miast mogą nie znać ulic. Firmware przyjmuje zgłoszenie bez `lat`/`lon` tylko z niepustym `loc`. Jeśli GPS złapie pozycję przed wysłaniem, idzie razem z opisem.
 
 ## API węzła (HTTPS)
 
@@ -71,38 +75,73 @@ Biblioteki: `LoRa` (Sandeep Mistry) i `ArduinoJson` 7. Płytka: `ESP32 Dev Modul
  "loc":"blok B, 2 piętro","name":"Anna","text":"starsza osoba, cukrzyca"}
 ```
 
-Odpowiedź: `{"ok":true,"status":"queued"}`. Ponowne wysłanie tego samego `from` + `id` nie tworzy duplikatu. Jeśli zgłoszenie miało status `failed`, wysyłka rusza od nowa.
+Bez GPS pola `lat`, `lon` i `acc` są pominięte, a `loc` jest wymagane (inaczej `400 missing fields or position`).
+
+Odpowiedź: `{"ok":true,"status":"queued"}`. Ponowne wysłanie tego samego `from` + `id` nie tworzy duplikatu.
+
+- `503 {"ok":false,"error":"node full"}`: wszystkie 24 miejsca zajmują niedostarczone zgłoszenia. Węzeł nigdy nie usuwa niedostarczonego zgłoszenia, żeby zrobić miejsce.
 
 `GET /api/status?from=A3F1`
 
 ```json
 {"node":{"id":"12313","lora":true,"clients":2},
- "messages":[{"id":4,"status":"ack"}],
- "replies":[{"ref":4,"seq":1,"text":"Zespół w drodze"}]}
+ "messages":[{"id":4,"status":"ack","tries":2}],
+ "replies":[{"ref":4,"seq":1,"text":"Zespół w drodze","seen":true}],
+ "followups":[{"ref":4,"n":1,"status":"ack"}]}
 ```
 
-Statusy: `queued` (w kolejce), `sent` (nadane radiem), `ack` (centrala potwierdziła), `failed` (brak potwierdzenia po 4 próbach).
+Statusy: `queued` (czeka na nadanie), `sent` (nadane radiem, `tries` prób), `ack` (centrala potwierdziła). Statusu „nie dotarło” nie ma: węzeł ponawia do skutku. `seq` to numer odpowiedzi centrali, `seen` mówi, czy centrala wie już o odczycie.
+
+`POST /api/seen {"from":"A3F1","id":4,"n":1}`: telefon pokazał odpowiedź nr 1. Węzeł przekazuje to centrali pakietem `V`.
+
+`POST /api/followup {"from":"A3F1","id":4,"n":1,"text":"woda dalej rośnie"}`: kolejna wiadomość telefonu do zgłoszenia nr 4 („Odpisz centrum”), do 160 B. Węzeł nadaje ją pakietem `F`, dopiero gdy samo zgłoszenie ma `A`, i ponawia do `G`. `404 unknown report`: węzeł nie zna zgłoszenia (telefon wtedy najpierw wysyła je ponownie). `503`: brak miejsca (16 wiadomości). Status w `followups`: `queued`, `sent`, `ack`.
 
 ## API centrali (HTTP, tylko sieć operatora)
 
 - `GET /api/state?since=SEQ` zwraca zgłoszenia zmienione od `SEQ` i listę węzłów.
-- `POST /api/reply {key, text}` wysyła odpowiedź. Klucz zgłoszenia to `węzeł:telefon:id`.
+- `POST /api/reply {key, text}` dodaje odpowiedź do kolejki i zwraca jej numer `{"ok":true,"n":3}`. Klucz zgłoszenia to `węzeł:telefon:id`. Można wysłać kilka odpowiedzi z rzędu, nie czekając na dostarczenie poprzednich. `503`: 100 odpowiedzi czeka jeszcze na dostarczenie.
+- W `GET /api/state` każde zgłoszenie ma `replies` (`[{n, text, status, tries, at, ms}]`, status `sending`, `delivered` albo `seen`), `replyN` (numer ostatniej odpowiedzi) i `replyStatus` (`sending`, gdy któraś jest w drodze, inaczej status ostatniej). Panel pokazuje przy każdej odpowiedzi pasek: W kolejce, Nadane radiem, Na węźle, Odczytane.
+- Zgłoszenie bez GPS ma w `GET /api/state` `lat` i `lon` równe `null`. Panel pokazuje wtedy wpisany adres z ostrzeżeniem i znacznik „bez GPS” na liście.
+- `followups` zgłoszenia to wiadomości od zgłaszającego: `[{n, text, at, ms}]`. Nowa wiadomość daje na liście znacznik „nowa wiadomość” i powiadomienie.
 - `POST /api/status {key, state}` zmienia status zgłoszenia: `new`, `accepted`, `progress` albo `closed`.
 - `POST /api/time {ms}` ustawia zegar centrali z przeglądarki operatora. ESP32 nie ma zegara RTC.
+- `GET /api/radiolog` zwraca log radiowy jako tekst. W panelu otwiera go przycisk „Log radiowy”.
+
+## Log radiowy
+
+Centrala zapisuje każdy pakiet, który nadała albo odebrała ze swojej sieci, w pliku `/radio.txt`. Pakiety obcych sieci (bez poprawnego podpisu) nie trafiają do logu. Jedna linia to jeden pakiet:
+
+```
+2026-12-05 19:45:51 RX -56 dBm SNR 13.8 M|51376|7B41|2|MED|1|0|52.22977|21.01178|14|||
+2026-12-05 19:45:51 TX A|51376|7B41|2
+2026-12-05 19:46:30 TX R|51376|7B41|2|1|Zespół w drodze
+2026-12-05 19:46:31 RX -57 dBm SNR 13.5 K|51376|7B41|2|1
+```
+
+- `TX-BLAD` oznacza nadawanie przerwane po 3 s, po którym radio zostało zrestartowane. `START` oznacza uruchomienie centrali.
+- Czas jest polski. Dopóki nikt nie otworzył panelu po starcie centrali, ESP32 nie zna daty. Wtedy w logu jest czas od uruchomienia, np. `+00:05:12`.
+- Po przekroczeniu 200 KB plik przechodzi do `/radio.old`, a poprzedni `/radio.old` jest usuwany. W pamięci zostaje ok. 400 KB, czyli kilka dni ruchu.
+- `upload-fs.sh` centrali najpierw odczytuje z płytki `/log.txt`, `/radio.txt` i `/radio.old`, a potem wgrywa je razem z nowymi plikami panelu.
 
 ## Pakiety LoRa
 
-Tekst UTF-8, pola rozdzielone `|`. Firmware zamienia `|` i znaki nowej linii w treści na spacje. Pakiet ma najwyżej 255 bajtów. Limity pól: `loc` 60 B, `name` 30 B, `text` 100 B, odpowiedź 160 B.
+Tekst UTF-8, pola rozdzielone `|`, a na końcu 4 bajty podpisu (patrz niżej). Firmware zamienia `|` i znaki nowej linii w treści na spacje. Pakiet razem z podpisem ma najwyżej 255 bajtów. Limity pól: `loc` 120 B, `name` 30 B, `text` 160 B, ale `loc` + `name` + `text` razem najwyżej 190 B (telefon pokazuje to paskiem i nie pozwala pisać dalej). Odpowiedź i wiadomość telefonu: 160 B.
 
 | Typ | Kierunek | Format |
 |---|---|---|
 | `M` zgłoszenie | węzeł → centrala | `M\|12313\|A3F1\|4\|MED\|3\|1\|52.22977\|21.01178\|14\|blok B\|Anna\|cukrzyca` |
 | `A` potwierdzenie | centrala → węzeł | `A\|12313\|A3F1\|4` |
-| `R` odpowiedź | centrala → węzeł | `R\|12313\|A3F1\|4\|Zespół w drodze` |
-| `K` odebrano odpowiedź | węzeł → centrala | `K\|12313\|A3F1\|4` |
-| `H` heartbeat | węzeł → centrala | `H\|12313\|2\|42\|0` (telefony, minuty pracy, zgłoszenia w kolejce) |
+| `R` odpowiedź nr n | centrala → węzeł | `R\|12313\|A3F1\|4\|1\|Zespół w drodze` |
+| `K` węzeł ma odpowiedź n | węzeł → centrala | `K\|12313\|A3F1\|4\|1` |
+| `V` telefon pokazał odpowiedź n | węzeł → centrala | `V\|12313\|A3F1\|4\|1` |
+| `W` centrala wie o odczycie | centrala → węzeł | `W\|12313\|A3F1\|4\|1` |
+| `F` wiadomość telefonu nr n | węzeł → centrala | `F\|12313\|A3F1\|4\|1\|woda dalej rośnie` |
+| `G` centrala ma wiadomość n | centrala → węzeł | `G\|12313\|A3F1\|4\|1` |
+| `H` heartbeat | węzeł → centrala | `H\|12313\|2\|42\|0\|-57\|9.5\|1184` (telefony, minuty pracy, zgłoszenia w kolejce, jak węzeł słyszy centralę: RSSI i SNR, puste gdy nie słyszał; sekundy trybu lotu, 0 = zwykły) |
+| `P` jak centrala słyszy węzeł | centrala → węzeł | `P\|12313\|-58\|13.0` (odpowiedź na każdy `H`: RSSI i SNR) |
+| `T` tryb lotu | centrala → węzeł | `T\|12313\|flight\|1200` (sekundy, 0 = koniec; wysyłane po każdym `H`, aż węzeł zgłosi zmianę) |
 
-Pola `M` po kolei: węzeł, telefon, numer zgłoszenia, kod, liczba osób, liczba rannych, szerokość, długość, dokładność w metrach, opis miejsca, kontakt, treść.
+Pola `M` po kolei: węzeł, telefon, numer zgłoszenia, kod, liczba osób, liczba rannych, szerokość, długość, dokładność w metrach, opis miejsca, kontakt, treść. Bez GPS szerokość, długość i dokładność są puste: `M|12313|A3F1|4|EVA|3|0||||ul. Wioślarska 8, szary blok|Anna|`.
 
 Kody zgłoszeń:
 
@@ -121,8 +160,36 @@ Kody zgłoszeń:
 
 ## Niezawodność i regulacje
 
-- Węzeł ponawia `M` po ok. 6 s, 15 s i 40 s, z losowym przesunięciem do 3 s. Po 4 próbach bez `A` ustawia `failed`, a telefon pokazuje przycisk „Wyślij ponownie”.
-- Centrala odsyła `A` na każdą kopię `M`, nawet na duplikat, bo poprzednie potwierdzenie mogło zginąć. Duplikaty zlicza i nie tworzy z nich nowych zgłoszeń.
-- Centrala ponawia `R` w tym samym rytmie co węzeł `M`, aż dostanie `K`. Panel pokazuje, czy odpowiedź dotarła.
-- Ustawienia radia: 433 MHz, SF9, BW 125 kHz, CR 4/5, sync word `0x42`, CRC włączone.
+Każda wiadomość dociera albo jest ponawiana bez końca. Żadna strona nie poddaje się po kilku próbach.
+
+- **Zgłoszenie:** węzeł ponawia `M` po 6 s, 15 s, 30 s, a potem co 60 s, z losowym przesunięciem do 3 s, aż dostanie `A`. Centrala odsyła `A` na każdą kopię `M`, nawet na duplikat, bo poprzednie potwierdzenie mogło zginąć. Duplikaty zlicza i nie tworzy z nich nowych zgłoszeń.
+- **Kilka naraz:** telefon może wysłać kolejne zgłoszenie, zanim poprzednie dotrze. Każde jest ponawiane osobno.
+- **Telefon pokazuje:** po wysłaniu formularz się zwija, a na górze jest karta zgłoszenia z paskiem postępu: Wysłane, W drodze, Odebrane, Odpowiedź (bez numerów prób; „to może potrwać do minuty”). Gdy węzeł nie zna zgłoszenia (restart węzła albo brak połączenia z telefonem), strona sama wysyła je do węzła jeszcze raz.
+- **Odpowiedź:** centrala numeruje odpowiedzi na dane zgłoszenie (1, 2, …) i ponawia każdą `R` osobno, w tym samym rytmie, aż dostanie `K` z jej numerem. Kilka odpowiedzi może być w drodze naraz. Węzeł przechowuje każdą (do 48) aż do odczytu na telefonie, a telefon układa je według numeru. Po restarcie centrali niedostarczone odpowiedzi są wysyłane dalej. W `/log.txt` linia `R|klucz|status|n|czas|treść`.
+- **Wiadomość telefonu:** węzeł ponawia `F` w tym samym rytmie, aż dostanie `G` z tym numerem. Centrala odsyła `G` na każdą kopię i zapisuje wiadomość w `/log.txt` (linia `F|klucz|n|czas|treść`).
+- **Odczyt:** gdy telefon wyświetli odpowiedzi, strona wywołuje `/api/seen` z numerem ostatniej, przed którą nie brakuje żadnej. `V n` znaczy, że odczytane są odpowiedzi 1..n. Węzeł ponawia `V`, aż centrala odpowie `W`.
+- **Panel pokazuje** przy każdej odpowiedzi: „Czeka na nadanie radiem”, „W drodze · nadano N×”, „Dotarło do węzła · czeka, aż telefon je pokaże”, „Odczytane na telefonie”.
+- Gdy węzeł dostanie `R` do zgłoszenia, którego nie zna (restart węzła), i tak zapisuje odpowiedź, żeby telefon mógł ją zobaczyć.
+- Ustawienia radia: 434,5 MHz, SF10, BW 125 kHz, CR 4/5, sync word `0xB5`, CRC włączone.
 - Pasmo 433,05–434,79 MHz w UE (ERC 70-03) pozwala na 10 mW e.r.p. i 10% czasu nadawania. Oba urządzenia nadają z mocą 10 dBm (`LORA_TX_DBM`). Po każdej transmisji trwającej t odczekują 9·t, więc nigdy nie przekraczają 10% czasu nadawania.
+
+## Bezpieczeństwo radia
+
+W okolicy działa wiele innych modułów LoRa. Węzły i centrala rozmawiają tylko ze sobą dzięki trzem zabezpieczeniom:
+
+- **Częstotliwość 434,5 MHz:** to wciąż pasmo 433,05–434,79 MHz, ale z dala od domyślnych 433,0–433,2 MHz, na których nadaje większość zestawów.
+- **Własny sync word `0xB5`:** zamiast domyślnego `0x12` i LoRaWAN-owego `0x34`. Moduł odrzuca wtedy część obcych pakietów już w radiu, choć nie wszystkie.
+- **Podpis każdego pakietu:** na końcu pakietu są 4 bajty skróconego HMAC-SHA256 liczonego wspólnym kluczem sieci. Pakiet bez poprawnego podpisu jest odrzucany przed jakąkolwiek obróbką. Dzięki temu nikt bez klucza nie wstrzyknie fałszywego zgłoszenia, potwierdzenia ani odpowiedzi. Licznik `foreign_dropped` w logu `alive` pokazuje, ile obcych pakietów odrzucono.
+
+Klucz:
+- Generuje go `./gen-lora-key.sh`. Zapisuje `lora_key.h` w `esp32-portal/` i `esp32-central/`. Plik nie trafia do gita.
+- Wszystkie płytki jednej sieci muszą być skompilowane z tym samym plikiem. Przekaż go zespołowi prywatnie, nie przez repozytorium. Bez niego kompilacja kończy się czytelnym błędem.
+- Nowy klucz (`--force`) to nowa sieć: trzeba ponownie wgrać wszystkie płytki.
+
+Treść zgłoszeń, w tym pozycja GPS, nie jest szyfrowana. Podpis chroni przed podszywaniem się, ale nie przed podsłuchem.
+
+## Zasięg i zrzut dronem
+
+- Węzeł mierzy łącze w obie strony: każdy pakiet od centrali daje pomiar „centrala → węzeł”, a odpowiedź `P` na sygnał życia daje „węzeł → centrala”. Telefon pokazuje 0–4 kreski z gorszego kierunku (zapas SNR ponad próg odbioru: ≥17 dB 4 kreski, ≥11 dB 3, ≥5 dB 2, mniej 1, brak pomiaru przez 150 s: 0).
+- Tryb lotu: po włączeniu węzeł przez 20 minut wysyła sygnał życia co 10 s zamiast co minutę. Panel może go przedłużyć albo wyłączyć (`POST /api/flight {node, minutes}`).
+- Panel „Zrzut dronem” prognozuje zapas sygnału po postawieniu węzła na ziemi: efektywny SNR w powietrzu (RSSI minus szum odbiornika) minus strata po wylądowaniu (model dwóch promieni dla anteny przy ziemi względem anteny na wysokości lotu, plus dodatkowe straty) minus próg odbioru SF. Liczy się gorszy kierunek. Odległość drona od centrali operator przepisuje z aplikacji drona. Werdykt: „Można lecieć dalej”, „Stawiaj teraz” (zapas w granicach 4 dB od wymaganego), „Za daleko – cofnij się”.

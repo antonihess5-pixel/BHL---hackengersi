@@ -3,6 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
 <title>Łączność awaryjna</title>
 <!-- Captive-portal landing page, served over plain HTTP. Self-contained: no external files.
      The real form needs HTTPS (GPS), so this page only sends the user there. -->
@@ -20,11 +21,19 @@
   .go { display: block; width: 100%; padding: 18px; border-radius: 14px; background: #b91c1c; color: #fff;
         text-align: center; font-size: 1.15rem; font-weight: 800; text-decoration: none;
         box-shadow: 0 6px 16px rgba(185,28,28,.35); }
-  .addr { display: inline-block; padding: 2px 8px; border-radius: 6px; background: #f3f4f6;
-          font-family: ui-monospace, monospace; font-weight: 700; }
+  .addr { display: inline-block; margin-top: 4px; padding: 4px 10px; border-radius: 6px; background: #f3f4f6;
+          font-size: 1.05rem; font-weight: 800; word-break: break-all; user-select: all; }
   ol { margin: 8px 0 0; padding-left: 22px; }
   li { margin-bottom: 8px; }
-  .small { color: #4b5563; font-size: .9rem; }
+  /* Night: follows the phone's dark mode. */
+  @media (prefers-color-scheme: dark) {
+    body { color: #e5e7eb; background: #0b0f14; }
+    header { background: #7f1d1d; }
+    .mark { color: #7f1d1d; }
+    .card { background: #141a22; border-color: #2b3440; }
+    .addr { background: #0b0f14; }
+    .go { background: #dc2626; box-shadow: none; }
+  }
 </style>
 </head>
 <body>
@@ -43,12 +52,11 @@
     <strong>Jeśli formularz się nie otworzy:</strong>
     <ol>
       <li>Zamknij to okno, ale <strong>nie rozłączaj się</strong> z siecią SIEĆ AWARYJNA.</li>
-      <li>Otwórz przeglądarkę (Chrome lub Safari) i wpisz <span class="addr">192.168.4.1</span></li>
-      <li>Zezwól stronie na dostęp do lokalizacji.</li>
+      <li>Otwórz przeglądarkę (Safari albo Chrome).</li>
+      <li>W pasku adresu wpisz:<br><span class="addr">%HOST%</span></li>
+      <li>Gdy telefon zapyta o lokalizację, wybierz „Pozwól”.</li>
     </ol>
   </div>
-
-  <p class="small">Jeśli masz zasięg komórkowy i zagrożone jest życie, dzwoń 112.</p>
 </main>
 </body>
 </html>
